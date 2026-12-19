@@ -1,0 +1,49 @@
+# QC Price Search
+
+Compares grocery prices across Blinkit, Zepto, Instamart, Flipkart Minutes, Amazon Now, JioMart and BigBasket from one
+search box, for your own address and with your own accounts. Runs on your PC (Windows 10 or 11, with Google Chrome).
+
+## Install
+
+1. Open PowerShell and paste:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/mustando/qc-price-search/main/install.ps1 | iex
+   ```
+
+   It installs Node.js if you don't have it, puts the tool in `QC-Price-Search` in your user folder, and adds a desktop icon.
+2. Add the Instamart extension to your normal Chrome, in its first profile (Chrome only lets you do this by hand). Open
+   `chrome://extensions`, turn on **Developer mode**, press **Load unpacked** and choose the `chrome-extension` folder the
+   installer shows you. In that same Chrome, sign in to Instamart on swiggy.com and set your address.
+3. Double-click **QC Price Search** on the desktop. The first time it asks for your area and address, then opens the apps in
+   a Chrome window of its own: sign in to each, set your delivery location, and close that window.
+
+Add your cards under "My cards & offers" on the search page, so cashback and card offers are counted.
+
+## Use
+
+- Type one item, or several separated by commas. `x3` after an item means three of it.
+- The results page shows every app's price, cheapest first. Wrong product? Pick the right one in the dropdown under it.
+- Tick **Add to cart** on the apps you want. The tool **empties that app's cart first**, adds your items and reads the real
+  delivery fees and offers. Tick several and your items stay only in the cheapest one.
+- It never places an order or pays. You check the cart and pay in the app yourself.
+
+## Updates
+
+The desktop icon looks for a newer version each time it starts and installs it. If the Instamart extension changed too, it
+asks you to press Reload on it in `chrome://extensions`.
+
+## What stays on your PC
+
+Your area and address (`settings.json`), cards (`wallet.json`), sign-ins (`chrome-profile`), and past searches and prices.
+None of it is sent anywhere by this tool or part of this repository.
+
+## Uninstall
+
+Remove the extension in `chrome://extensions`, then delete the desktop icon, the `QC-Price-Search` folder and `.qc-chrome`
+(both in your user folder).
+
+---
+
+A personal project, not connected to any of these apps. Their pages change, which can break it; each app's own terms apply to
+how you use it.

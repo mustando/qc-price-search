@@ -1,0 +1,11 @@
+# Personal or made on each PC: never upload these
+node_modules/
+chrome-profile/
+browser-profile/
+results/
+settings.json
+wallet.json
+price-history.json
+fees-seen.json
+banner-cache.json
+.installed

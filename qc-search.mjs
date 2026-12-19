@@ -1,0 +1,1470 @@
+// Quick-commerce price comparison for your area (set in settings.json).
+//   First time:  node qc-search.mjs --setup      -> set your location in every tab, then close the browser
+//   Search:      node qc-search.mjs "amul butter 500g"   (several: "amul butter 500g, haldi 200 gm")
+//   Several of one: node qc-search.mjs "amul milk 1 l x3"
+//   Search page: node qc-search.mjs --ui                 -> search box with suggestions, in Chrome
+import { chromium } from 'playwright';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { cartFor, cartUrl, emptyCart, showCart } from './carts.mjs';
+import { awake, newTab, parseBill, parseOffers, readBanners } from './offers.mjs';
+import { ADDRESS, LOCATION } from './settings.mjs';
+
+// Paths are relative to this script, so the desktop shortcut works from anywhere.
+const PROFILE_DIR = resolve(import.meta.dirname, 'chrome-profile');
+const RESULTS_DIR = resolve(import.meta.dirname, 'results');
+const SETUP_MARKER = join(PROFILE_DIR, '.setup-done');
+const MAX_PER_PLATFORM = 8;
+
+// Your cards and the offers to apply (edit them on the search page; saved in wallet.json).
+// Card rates are the card's own cashback/rewards in %, with an optional higher rate on one app.
+// Offers: app ('Any' = every app), bank (blank = a coupon anyone can use), kind 'pct' or 'flat',
+// value, min cart value, max discount (0 = no cap).
+const WALLET_FILE = resolve(import.meta.dirname, 'wallet.json');
+const DEFAULT_WALLET = { cards: [], offers: [] };
+const loadWallet = () => { try { return JSON.parse(readFileSync(WALLET_FILE, 'utf8')); } catch { return DEFAULT_WALLET; } };
+const saveWallet = w => writeFileSync(WALLET_FILE, JSON.stringify(w, null, 2));
+// Keeps only well-formed cards and offers (the search page sends what you typed).
+function cleanWallet(w) {
+  const num = v => Math.max(0, +v || 0);
+  return {
+    cards: (w?.cards || []).filter(c => String(c.name || '').trim()).map(c => ({
+      name: String(c.name).trim().slice(0, 60), rate: num(c.rate), note: String(c.note || '').slice(0, 160),
+      type: c.type === 'debit' ? 'debit' : 'credit',
+      special: c.special?.app ? { app: String(c.special.app), rate: num(c.special.rate) } : null })),
+    offers: (w?.offers || []).filter(o => num(o.value) > 0).map(o => ({
+      app: String(o.app || 'Any'), bank: String(o.bank || '').trim().slice(0, 30), kind: o.kind === 'flat' ? 'flat' : 'pct',
+      cardType: ['credit', 'debit'].includes(o.cardType) ? o.cardType : '',
+      value: num(o.value), min: num(o.min), max: num(o.max), text: String(o.text || '').slice(0, 160), from: String(o.from || 'you').slice(0, 30) })),
+  };
+}
+// Which card and offers make a cart cheapest: shared with the results page, so both always agree.
+const PAY = readFileSync(resolve(import.meta.dirname, 'pay.js'), 'utf8');
+const payBest = new Function(`${PAY}\nreturn payBest;`)();
+
+const readJson = (file, otherwise) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return otherwise; } };
+const dayOf = t => new Date(t).toLocaleDateString('en-CA'); // 2026-12-16, in local time
+
+// Prices seen in past searches: { "app|name|size": [["2026-12-08", 324], ...] }, one a day, newest last.
+const HISTORY_FILE = resolve(import.meta.dirname, 'price-history.json');
+const productKey = (app, x) => `${app}|${x.name}|${x.qty}`.toLowerCase();
+function addPrices(history, items, day) {
+  for (const { results } of items) for (const [app, list] of Object.entries(results)) {
+    if (!Array.isArray(list)) continue;
+    for (const x of list) {
+      if (x.status !== 'available') continue;
+      const key = productKey(app, x), days = (history[key] || []).filter(([d]) => d !== day);
+      history[key] = [...days, [day, x.price]].sort((a, b) => (a[0] < b[0] ? -1 : 1)).slice(-60);
+    }
+  }
+  return history;
+}
+function loadHistory() {
+  const saved = readJson(HISTORY_FILE, null);
+  if (saved) return saved;
+  const history = {}; // the first time: start from the searches already saved
+  let files = [];
+  try { files = readdirSync(RESULTS_DIR).filter(f => f.endsWith('.json')); } catch {}
+  for (const f of files) {
+    const data = readJson(join(RESULTS_DIR, f), null);
+    if (data) addPrices(history, data.items || [data], dayOf(statSync(join(RESULTS_DIR, f)).mtimeMs));
+  }
+  return history;
+}
+// What a product cost on earlier days: { low, lowOn, last, lastOn }, or null if it wasn't seen before today.
+function pastPrice(history, app, x) {
+  const days = (history[productKey(app, x)] || []).filter(([d]) => d < dayOf(Date.now()));
+  if (!days.length) return null;
+  const low = days.reduce((a, b) => (b[1] <= a[1] ? b : a)), last = days.at(-1);
+  return { low: low[1], lowOn: low[0], last: last[1], lastOn: last[0] };
+}
+
+// Delivery and other fees read from real carts: { app: [{ items, fees, minOrder, day }] }. Apps show a fee only for the
+// cart you have, so these tell what a smaller cart (half of a split order) would cost.
+const FEES_FILE = resolve(import.meta.dirname, 'fees-seen.json');
+function saveFee(app, bill) {
+  const seen = readJson(FEES_FILE, {});
+  seen[app] = [...(seen[app] || []).filter(f => f.items !== bill.items), { items: bill.items, fees: bill.fees, minOrder: bill.minOrder, day: dayOf(Date.now()) }].slice(-40);
+  writeFileSync(FEES_FILE, JSON.stringify(seen));
+}
+
+// Edit these if a platform changes its search URL.
+const PLATFORMS = [
+  { name: 'Blinkit',          color: '#f8cb46', home: 'https://blinkit.com/',                  search: q => `https://blinkit.com/s/?q=${q}` },
+  { name: 'Zepto',            color: '#5a1e96', home: 'https://www.zepto.com/',                search: q => `https://www.zepto.com/search?query=${q}` },
+  { name: 'Instamart',        color: '#fc8019', home: 'https://www.swiggy.com/instamart',      search: q => `https://www.swiggy.com/instamart/search?custom_back=true&query=${q}`,
+    // Instamart blocks automated browsers, so it opens in your own Chrome and the extension sends its products back.
+    viaExtension: true },
+  { name: 'Flipkart Minutes', color: '#2874f0', home: 'https://www.flipkart.com/flipkart-minutes-store?marketplace=HYPERLOCAL', search: q => `https://www.flipkart.com/search?q=${q}&marketplace=HYPERLOCAL`,
+    // Flipkart asks for a delivery address on the first visit in a tab (no question once products show without one):
+    // pick the saved address, then search with the page's own search box.
+    prepare: async (page, url, query) => {
+      const prompt = page.getByText('Select delivery address').first();
+      let asked = false;
+      for (let t = Date.now(), shown = 0; Date.now() - t < 10000 && !asked && shown < 3;) {
+        await page.waitForTimeout(400);
+        asked = await prompt.isVisible().catch(() => false);
+        if ((await readProducts(page, query).catch(() => [])).length) shown++;
+      }
+      if (!asked) return;
+      await page.getByText(ADDRESS).first().click();
+      await page.waitForTimeout(3000);
+      const box = page.locator('input[name="q"], input[placeholder*="Search for" i]').first();
+      await box.fill(query);
+      await box.press('Enter');
+      await page.waitForLoadState('domcontentloaded');
+    } },
+  { name: 'Amazon Now',       color: '#ff9900', home: 'https://www.amazon.in/tez/browse?qcbrand=qqfsWw9RkO',
+    // Amazon Now's own store (only 10-minute delivery items), not general Amazon search. It expects the query encoded twice.
+    search: q => `https://www.amazon.in/tez/browse/search?qcbrand=qqfsWw9RkO&searchKeyword=${encodeURIComponent(q)}` },
+  { name: 'JioMart',          color: '#0078ad', home: 'https://www.jiomart.com/',              search: q => `https://www.jiomart.com/products?q=${q}` },
+  { name: 'BigBasket',        color: '#84c225', home: 'https://www.bigbasket.com/',            search: q => `https://www.bigbasket.com/ps/?q=${q}` },
+];
+
+// Start Chrome as a normal window (own profile: Chrome blocks automating your everyday one), then attach.
+// Letting Playwright launch it adds automation flags that Instamart/BigBasket/Flipkart detect and block.
+const CHROME = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+  .map(d => join(d || '', 'Google', 'Chrome', 'Application', 'chrome.exe')).find(f => existsSync(f)) || 'chrome.exe';
+const DEBUG_PORT = 9333;
+// The profile is opened through a short link to it: its real path is so long that Windows can't create some sites'
+// storage files in it (BigBasket's basket then never loads).
+const SHORT_PROFILE = join(homedir(), '.qc-chrome');
+function linkProfile() {
+  mkdirSync(PROFILE_DIR, { recursive: true });
+  try { if (realpathSync(SHORT_PROFILE) === realpathSync(PROFILE_DIR)) return; } catch {}
+  try { rmdirSync(SHORT_PROFILE); } catch {} // a link to an old place: removes the link only
+  symlinkSync(PROFILE_DIR, SHORT_PROFILE, 'junction');
+}
+// Attaches to the tool's Chrome if it is already open, and starts it only if it isn't.
+async function launch() {
+  const attach = () => chromium.connectOverCDP(`http://127.0.0.1:${DEBUG_PORT}`);
+  let browser = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`).then(attach).catch(() => null);
+  if (!browser) {
+    linkProfile();
+    spawn(CHROME, [`--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${SHORT_PROFILE}`,
+      '--no-first-run', '--no-default-browser-check', '--window-size=1280,900',
+      // Leaves a strip of your own Chrome in view: Chrome stops drawing a window that is fully covered, and
+      // Instamart (which runs there) then never shows its products.
+      '--window-position=90,0',
+      // All 7 searches run in background tabs at once; stop Chrome from pausing those tabs.
+      '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+      'about:blank'],
+      { detached: true, stdio: 'ignore' }).unref();
+    for (let i = 0; i < 80 && !browser; i++) browser = await attach().catch(() => new Promise(r => setTimeout(r, 250)));
+  }
+  if (!browser) throw new Error('Could not start Chrome');
+  return { browser, context: browser.contexts()[0] };
+}
+// Open a page or file in your everyday Chrome (not the tool's own profile, not the Windows default browser).
+// Opens in your normal Chrome, always in the "Default" profile (where the Instamart extension is),
+// as a new tab in that profile's open window.
+const openInChrome = target => spawn(CHROME, ['--profile-directory=Default', target], { detached: true, stdio: 'ignore' }).unref();
+
+// The product reader is shared with the Chrome extension (which reads Instamart in your own Chrome).
+const EXTRACTOR = readFileSync(join(import.meta.dirname, 'chrome-extension', 'extractor.js'), 'utf8');
+const readProducts = (page, query) =>
+  page.evaluate(`${EXTRACTOR}\nextractProducts(${JSON.stringify({ max: MAX_PER_PLATFORM, query })})`);
+
+// An app's tab: the one it already has in the tool's Chrome, or a new one.
+const tabFor = async (context, p) => {
+  const open = context.pages().find(t => t.url().startsWith(new URL(p.home).origin));
+  return open ? awake(open) : newTab(context);
+};
+
+async function searchPlatform(page, p, query) {
+  const url = p.search(encodeURIComponent(query));
+  const result = { ...p, url, products: [], error: null, screenshot: null };
+  try {
+    const open = async () => {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (p.prepare) await p.prepare(page, url, query);
+    };
+    // If the page doesn't respond: wait 10 seconds, then refresh.
+    const waitAndRefresh = async () => {
+      console.log(`  ${p.name.padEnd(17)} … not responding, refreshing in 10s`);
+      await page.waitForTimeout(10000);
+      await open();
+    };
+    await open().catch(waitAndRefresh);
+    // Keep checking: some sites show loading placeholders for a while before products appear.
+    for (let t = Date.now(), first = 0, retried = false, before = '', same = 0; Date.now() - t < 45000;) {
+      if (!first && !retried && Date.now() - t > 15000) { retried = true; await waitAndRefresh().catch(() => {}); } // still nothing
+      await page.mouse.wheel(0, 900).catch(() => {}); // trigger lazy-loaded cards and images
+      await page.waitForTimeout(400);
+      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+      await page.waitForTimeout(400);
+      const found = await readProducts(page, query).catch(() => []);
+      if (found.length) first ||= Date.now();
+      if (found.length >= result.products.length) result.products = found; // the fullest list seen
+      // done when the products stop changing, so a half-loaded page isn't taken: a full list needs two equal looks, a
+      // short one five. Some pages never sit still: 5 seconds after the first products is enough.
+      same = found.length && JSON.stringify(found) === before ? same + 1 : 0;
+      before = JSON.stringify(found);
+      if (first && (same >= (found.length >= MAX_PER_PLATFORM ? 1 : 4) || Date.now() - first > 5000)) break;
+    }
+    // Nothing for a long search (Amazon Now needs every word to match, so one typo empties it):
+    // try once more with just the first and last words, "odonil purple room freshner gel" -> "odonil gel".
+    const nameWords = query.split(/\s+/).filter(w => /[a-z]{3,}/i.test(w) && !/^\d/.test(w) && !/^(gms?|kgs?|ml|ltrs?|litres?|pcs|pack)$/i.test(w));
+    if (!result.products.length && nameWords.length >= 3) {
+      const short = `${nameWords[0]} ${nameWords[nameWords.length - 1]}`;
+      const shortUrl = p.search(encodeURIComponent(short));
+      console.log(`  ${p.name.padEnd(17)} … nothing found, trying "${short}"`);
+      await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (p.prepare) await p.prepare(page, shortUrl, short);
+      for (let i = 0; i < 6 && !result.products.length; i++) {
+        await page.waitForTimeout(2000);
+        result.products = await readProducts(page, query);
+      }
+      if (result.products.length) result.url = shortUrl;
+    }
+    if (!result.products.length) {
+      result.error = 'No products found (no results, location not set, or the site blocked the request).';
+      result.screenshot = (await page.screenshot({ type: 'jpeg', quality: 50 })).toString('base64');
+    }
+  } catch (e) {
+    result.error = e.message.split('\n')[0];
+  }
+  console.log(`  ${p.name.padEnd(17)} ${result.error ? '✗ ' + result.error : '✓ ' + result.products.length + ' items'} · ${query}`);
+  return result;
+}
+
+// "amul milk 1 l x3" = three of them. Up to 20, and only with a space before the x ("lunch box 2" is a product).
+function parseItem(text) {
+  const m = text.match(/^(.*\S)\s+[x×]\s*(\d{1,2})$/i), n = m ? +m[2] : 0;
+  return n >= 1 && n <= 20 ? { query: m[1], count: n } : { query: text, count: 1 };
+}
+const times = it => (it.count > 1 ? ` × ${it.count}` : '');
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const rs = n => '₹' + n.toLocaleString('en-IN');
+
+function card(prod, platform) {
+  const oos = prod.status !== 'available';
+  return `<a class="card${oos ? ' oos' : ''}" href="${esc(prod.link || platform.url)}" target="_blank">
+    <img src="${esc(prod.image)}" loading="lazy" referrerpolicy="no-referrer">
+    <div class="name">${esc(prod.name)}</div>
+    <div class="qty">${esc(prod.qty)}</div>
+    <div class="price">${rs(prod.price)} ${prod.mrp ? `<s>${rs(prod.mrp)}</s>` : ''}</div>
+    <div class="status">${oos ? 'Out of stock' : 'In stock'}</div>
+  </a>`;
+}
+
+// Ranks one item's results: each app's best pick (best) and why a pick is only a closest match (note).
+function rankItem(query, results) {
+  // Top strip: per platform, among in-stock products, the ones matching the most searched words
+  // (accessories like cables skipped unless searched for). If the search names a size ("2 litre"),
+  // that size is preferred; otherwise sizes are compared by the price for the size you asked for.
+  // "65 W" -> "65w", "500 ml" -> "500ml" (units only, so "a2 buffalo" stays two words)
+  const norm = s => s.toLowerCase().replace(/(\d)\s+(?=(w|g|gm|gms|kg|ml|l|ltr|mah|v|a|pcs)\b)/g, '$1');
+  const UNIT_WORD = /^(\d+(\.\d+)?)?(g|gm|gms|grams?|kgs?|ml|l|ltrs?|litres?|liters?|pcs|pack)$/; // sizes are not name words
+  // Packs are a preference, not part of the name: "pouch" picks the pouch where there is one.
+  const PACKS = /^(pouch|bottle|jar|packet|box|carton|refill|tub)$/;
+  // What a product is called, with its size line ("1 L - Tetra Pak"), and with split names joined ("Milky Mist" -> "milkymist").
+  const named = x => { const t = norm(`${x.name} ${x.qty || ''}`); return `${t} ${t.replace(/\b([a-z]{3,})(?= ([a-z]{3,})\b)/g, '$1$2 ')}`; };
+  const typed = norm(query).split(/[^a-z0-9.]+/).map(w => w.replace(/^\.+|\.+$/g, ''))
+    .filter(w => (w.length >= 3 || /^[a-z]\d$/.test(w)) && !/^[\d.]+$/.test(w) && !UNIT_WORD.test(w) && (w !== 'dozen' || /baker/i.test(query)));
+  const packs = typed.filter(w => PACKS.test(w));
+  // A number of pieces: "eggs 12 pack", "12 pcs", "pack of 6". Only used when the search asks for one.
+  const countOf = text => {
+    const t = (text || '').toLowerCase();
+    const all = [...t.matchAll(/\b(\d+)\s*(?:pcs?|pieces?|units?|nos?|n|eggs?|packs?)\b/g), ...t.matchAll(/\bpack of (\d+)\b/g)].map(m => +m[1]);
+    const dozen = t.replace(/baker'?s dozen/, '').match(/(?:\b(\d+)\s*)?\bdozen\b/);
+    if (dozen) all.push(12 * (dozen[1] || 1));
+    return all.length && Math.max(...all) > 1 ? { kind: 'count', amount: Math.max(...all) } : null;
+  };
+  // Size in ml or g, e.g. "2 litre" -> {kind:'vol', amount:2000}; "2 x 500 ml" -> 1000.
+  const sizeOf = text => {
+    const m = (text || '').toLowerCase()
+      .match(/(?:(\d+)\s*x\s*)?(\d+(?:\.\d+)?)\s*(ml|ltrs?|litres?|liters?|l|kgs?|gms?|grams?|g)\b(?:\s*x\s*(\d+)\b)?/);
+    if (!m) return null;
+    const [kind, per] = m[3] === 'ml' ? ['vol', 1] : /^l/.test(m[3]) ? ['vol', 1000] : /^kg/.test(m[3]) ? ['mass', 1000] : ['mass', 1];
+    return { kind, amount: parseFloat(m[2]) * per * (+(m[1] || m[4] || 1)) };
+  };
+  const showSize = s => s.kind === 'count' ? `${s.amount} pcs` : s.kind === 'vol'
+    ? (s.amount >= 1000 ? `${+(s.amount / 1000).toFixed(2)} l` : `${+s.amount.toFixed(0)} ml`)
+    : (s.amount >= 1000 ? `${+(s.amount / 1000).toFixed(2)} kg` : `${+s.amount.toFixed(0)} g`);
+  const wanted = sizeOf(query) || countOf(query);
+  const prodSize = x => (wanted?.kind === 'count' && (countOf(x.qty) || countOf(x.name))) || sizeOf(x.qty) || sizeOf(x.name);
+  const comparable = x => wanted && prodSize(x)?.kind === wanted.kind;
+  const sameSize = x => comparable(x) && Math.abs(prodSize(x).amount - wanted.amount) <= wanted.amount * 0.03;
+  // What the size you asked for would cost at this product's rate (₹42 for 500 ml -> ₹168 for 2 l).
+  const cost = x => comparable(x) ? x.price * wanted.amount / prodSize(x).amount : x.price;
+  const SAME = { charger: /charger|adapt[eo]r/ }; // shops call a laptop charger an "adapter"
+  // Whole words only ("butter" must not match "buttermilk"); singular and plural both count
+  // ("chargers", "egg"/"eggs", "blueberry"/"blueberries").
+  const wordRe = w => {
+    const e = w.replace(/\./g, '\\.');
+    if (/(y|ies)$/.test(w) && w.length > 4) return new RegExp(`\\b${e.replace(/(y|ies)$/, '')}(y|ies)\\b`);
+    return new RegExp(`\\b${/[^s]s$/.test(w) && w.length > 3 ? e.slice(0, -1) : e}(s|es)?\\b`);
+  };
+  const matches = (name, w) => (SAME[w] || wordRe(w)).test(name);
+  // A typo: a word no app has, one letter away from one they do have ("freshner" -> "freshener", "dawat" -> "daawat").
+  const names = results.flatMap(r => r.products.map(named));
+  const oneOff = (a, b) => {
+    if (Math.abs(a.length - b.length) > 1) return false;
+    let i = 0; while (i < a.length && a[i] === b[i]) i++;
+    let j = 0; while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+    return Math.max(a.length, b.length) - i - j <= 1;
+  };
+  const fixTypo = w => {
+    if (w.length < 5 || /\d/.test(w) || names.some(n => matches(n, w))) return w;
+    const count = {};
+    for (const n of names) for (const t of new Set(n.split(/[^a-z0-9]+/))) if (t[0] === w[0] && oneOff(w, t)) count[t] = (count[t] || 0) + 1;
+    return Object.keys(count).sort((a, b) => count[b] - count[a])[0] || w;
+  };
+  const words = typed.filter(w => !PACKS.test(w)).map(fixTypo);
+  // The last searched word is usually the product itself ("amul salted BUTTER"), so it weighs a bit more:
+  // a salted butter of another brand beats an Amul salted buttermilk.
+  const ALTERED = ['raw', 'diced', 'sliced', 'cut', 'chopped', 'peeled', 'frozen'];
+  const score = x => words.reduce((s, w, i) => s + (matches(named(x), w) ? (i === words.length - 1 ? 1.5 : 1) : 0), 0);
+  // Between products that match equally well, size included: the pack you asked for, and the plain thing over a raw, cut or
+  // frozen one.
+  const prefer = list => {
+    const rank = x => packs.filter(w => matches(named(x), w)).length - (ALTERED.some(a => !words.includes(a) && matches(norm(x.name), a)) ? 1 : 0);
+    const top = Math.max(...list.map(rank));
+    return list.filter(x => rank(x) === top);
+  };
+  // Products that only go *with* the thing searched for ("charger cable", "car charger").
+  const ACCESSORY = ['cable', 'connector', 'jack', 'converter', 'car', 'holder', 'cover', 'case', 'stand', 'protector'];
+  // Judge by the core name: "Adapter (No Power Cable)" or "Charger | Durable Cable" is still a charger.
+  const core = x => norm(x.name).split('|')[0].replace(/\b(with|without|no)\b.*$/, '');
+  const accessory = x => ACCESSORY.some(a => !words.includes(a) && new RegExp(`\\b${a}\\b`).test(core(x)));
+  // What a product *is*: the last word of its name, skipping sizes, brackets, "- Premium", "for laptop" and
+  // words that only describe it. "Epigamia Blueberry Flavoured Yogurt" is a yogurt; "Fresh Blueberry 125 g" is a blueberry.
+  const DESCRIBES = new Set(['fresh', 'frozen', 'natural', 'premium', 'imported', 'organic', 'whole', 'raw', 'loose', 'pack',
+    'packet', 'pouch', 'box', 'punnet', 'tray', 'jar', 'bottle', 'tub', 'refill', 'approx', 'net', 'value', 'family', 'large',
+    'small', 'medium', 'big', 'jumbo', 'mini', 'regular', 'classic', 'original', 'new', 'pcs', 'piece', 'pieces', 'nos', 'unit',
+    'units', 'of', 'x', 'and', 'in', 'ripe', 'semi', 'free', 'iodised', 'iodized', 'evaporated', 'vacuum']);
+  const kindOf = x => {
+    const s = norm(x.name).split('|')[0].replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s[-–]\s.*$/, '')
+      .replace(/\b(with|without|no|for)\b.*$/, '');
+    const t = s.split(/[^a-z0-9.']+/).filter(w => w && !/^\d/.test(w) && !UNIT_WORD.test(w));
+    while (t.length > 1 && DESCRIBES.has(t[t.length - 1])) t.pop();
+    return t.slice(-2); // the last two words: a scent or variant may follow ("Detergent Powder Lemon")
+  };
+  const head = words[words.length - 1];
+  // Things made from it, or only shaped like it ("Tomato Ketchup", "Onion Flakes", "Plastic Egg Baskets"), and things a
+  // flavour goes *into*: "Amul Greek Yoghurt Blueberry" is a yoghurt even though it ends in "blueberry".
+  const CARRIERS = ['yogurt', 'yoghurt', 'yougurt', 'curd', 'lassi', 'shake', 'milkshake', 'smoothie', 'ice cream', 'cake',
+    'cheesecake', 'muffin', 'cookie', 'biscuit', 'bar', 'chocolate', 'truffle', 'candy', 'juice', 'drink', 'jam', 'syrup',
+    'cereal', 'muesli', 'granola', 'pancake', 'wafer', 'spread', 'flavour', 'flavoured', 'flavor', 'flavored', 'essence',
+    'ketchup', 'sauce', 'puree', 'chutney', 'pickle', 'soup', 'chips', 'flakes', 'makhana', 'popcorn', 'noodles', 'pasta',
+    'namkeen', 'bhujia', 'seasoning', 'nankhatai', 'khari', 'toast', 'rusk', 'dried', 'dehydrated', 'seeds', 'shampoo', 'soap',
+    'toy', 'playset', 'wooden', 'basket', 'storage', 'boiler'];
+  const made = words.some(w => CARRIERS.includes(w)); // "onion flakes" may well be dried
+  const carrierIn = x => CARRIERS.find(c => !words.includes(c) && !(made && /^(dried|dehydrated)$/.test(c)) && wordRe(c).test(norm(x.name).split('|')[0]));
+  // A name with every word of a longer search is the thing itself, whatever it ends in:
+  // "surf excel easy wash" is "Surf Excel Easy Wash Detergent Powder".
+  // So is a shorter one when the search is a brand: most products that have the word end in something else
+  // ("bisleri" is water and soda, "saffola gold" is oil).
+  const ends = x => words.some(w => kindOf(x).some(k => matches(k, w)));
+  const withAll = results.flatMap(r => r.products).filter(x => words.length && words.every(w => matches(named(x), w)) && !carrierIn(x));
+  const brand = withAll.filter(x => !ends(x)).length > withAll.length / 2;
+  const fullName = x => (words.length >= 3 || brand) && words.every(w => matches(named(x), w));
+  const rightKind = x => !head || ((fullName(x) || ends(x)) && !carrierIn(x));
+  // Only when some app sells the thing itself: then yogurts, bars and cheesecakes don't count as "blueberry".
+  // (For "coca cola", where every product is a "soft drink", nothing is marked.)
+  const checkKind = !!head && results.some(r => r.products.some(rightKind));
+  const cheapest = list => list.reduce((a, b) => (b.price < a.price ? b : a), list[0]);
+  // Price per kg or per litre, so a 1 kg pack beats a 200 g one that costs less but is dearer per gram.
+  // Compared in the unit most of this item's products use (kg for butter, litres for milk).
+  const perUnit = x => { const s = prodSize(x); return s && s.amount > 0 ? { kind: s.kind, per: x.price * (s.kind === 'count' ? 1 : 1000) / s.amount } : null; };
+  const kindCount = {};
+  for (const r of results) for (const x of r.products) { const u = perUnit(x); if (u) kindCount[u.kind] = (kindCount[u.kind] || 0) + 1; }
+  const unitKind = Object.keys(kindCount).sort((a, b) => kindCount[b] - kindCount[a])[0];
+  const unitPrice = x => { const u = perUnit(x); return u && u.kind === unitKind ? Math.round(u.per * 100) / 100 : null; };
+  // The words that tell versions of a product apart: "Tata Crystal Salt" -> crystal.
+  const version = x => new Set(norm(x.name).split('|')[0].replace(/z/g, 's').split(/[^a-z]+/)
+    .filter(t => t.length > 2 && t !== 'pure' && !DESCRIBES.has(t) && !PACKS.test(t) && !UNIT_WORD.test(t) && !words.some(w => matches(t, w))));
+  // 0 to 1, from the names and the price: every app sells the same salt at about ₹32, whatever they call it.
+  const alike = (x, y) => {
+    const a = version(x), b = version(y), both = [...a].filter(t => b.has(t)).length, all = a.size + b.size - both;
+    return (all ? both / all : 1) * 0.55 + Math.max(0, 1 - Math.abs(Math.log(x.price / y.price)) / 0.25) * 0.45;
+  };
+  const plain = x => 0.4 / (1 + version(x).size); // "Tata Salt" over "Tata Salt Superlite": the ordinary one has the fewest extra words
+  // Equally good products in the size asked for, per app; and the version most apps have something close to. Picking that
+  // one everywhere compares like with like, not crystal salt on one app with iodised salt on the next.
+  const bestOf = products => {
+    const inStock = products.filter(x => x.status === 'available' && sameSize(x) && words.every(w => matches(named(x), w)) && (!checkKind || rightKind(x)));
+    const main = inStock.filter(x => !accessory(x));
+    return main.length ? prefer(main) : [];
+  };
+  const perApp = wanted && words.length > 1 ? results.map(r => bestOf(r.products)).filter(l => l.length) : [];
+  let common = null;
+  if (perApp.length > 1) {
+    const all = perApp.flat().map(x => ({ x, support: perApp.reduce((sum, l) => sum + Math.max(...l.map(y => alike(x, y) + plain(y))), 0) }));
+    common = all.reduce((a, b) => (b.support - a.support || a.x.price - b.x.price) > 0.001 ? b : a).x;
+  }
+  const pick = products => {
+    const inStock = products.filter(x => x.status === 'available');
+    const sameKind = checkKind ? inStock.filter(rightKind) : [];
+    const main = (sameKind.length ? sameKind : inStock).filter(x => !accessory(x));
+    const pool = main.length ? main : sameKind.length ? sameKind : inStock;
+    const top = Math.max(0, ...pool.map(score));
+    const cands = pool.filter(x => score(x) === top);
+    if (wanted) {
+      const exact = cands.filter(sameSize);
+      if (exact.length) {
+        const same = prefer(exact);
+        if (!common || !words.every(w => matches(named(same[0]), w))) return cheapest(same);
+        const near = Math.max(...same.map(x => alike(common, x)));
+        return cheapest(same.filter(x => alike(common, x) >= near - 0.1));
+      }
+      const comp = cands.filter(comparable);
+      // not sold in that size: the nearest size (a 7 kg bag is no stand-in for 1 kg), then the cheaper rate
+      const gap = x => Math.abs(Math.log(prodSize(x).amount / wanted.amount));
+      if (comp.length) return comp.reduce((a, b) => (gap(b) - gap(a) || cost(b) - cost(a)) < 0 ? b : a);
+    }
+    // No size asked for: the lowest price per kg / litre among the products whose size is known.
+    const sized = prefer(cands).filter(x => unitPrice(x) !== null);
+    if (sized.length) return sized.reduce((a, b) => (unitPrice(b) < unitPrice(a) ? b : a));
+    return cheapest(prefer(cands)) || products[0];
+  };
+  // Missing searched words or a different size -> only a "closest match"; note says why, in words.
+  const assess = p => {
+    const missing = words.filter(w => !matches(named(p), w));
+    const otherKind = checkKind && !missing.includes(head) && !rightKind(p);
+    const offSize = !!wanted && !sameSize(p);
+    const note = [
+      otherKind ? `a ${(carrierIn(p) || kindOf(p).at(-1) || 'different product').replace(/^flavou?red$|^flavou?r$/, 'flavoured product')}, not plain ${head}` : '',
+      missing.length ? `no “${missing.join(' ')}”` : '',
+      !offSize ? '' : comparable(p)
+        ? `${showSize(prodSize(p))}, not ${showSize(wanted)} · ≈${rs(Math.round(cost(p)))} for ${showSize(wanted)}`
+        : `size not listed (you asked for ${showSize(wanted)})`,
+    ].filter(Boolean).join(' · ');
+    const wrongName = missing.length > 0 || otherKind;
+    return { wrongName, offSize, partial: wrongName || offSize, note, cost: Math.round(cost(p) * 100) / 100 };
+  };
+  // Everything the results page needs to rank, and re-rank when you pick a different product.
+  return {
+    query,
+    apps: results.map(r => {
+      const p = pick(r.products);
+      return {
+        name: r.name, color: r.color,
+        products: r.products.map(x => ({ name: x.name, qty: x.qty, price: x.price, mrp: x.mrp, status: x.status,
+          link: x.link || r.url, image: x.image, ...assess(x),
+          unit: unitPrice(x), unitLabel: { vol: 'litre', count: 'piece' }[unitKind] || 'kg' })),
+        pick: p ? r.products.indexOf(p) : -1,
+      };
+    }),
+  };
+}
+
+const CSS = `
+  body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f5f5f7;color:#1d1d1f}
+  h1{margin:0 0 4px} .sub{color:#666;margin-bottom:24px}
+  h2{font-size:18px;margin:28px 0 10px;display:flex;align-items:center;gap:8px}
+  .dot{width:12px;height:12px;border-radius:50%} h2 a{font-size:13px;font-weight:400;color:#06c}
+  .row{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px}
+  .card{flex:0 0 170px;background:#fff;border-radius:12px;padding:10px;text-decoration:none;color:inherit;box-shadow:0 1px 3px #0001;position:relative}
+  .card img{width:100%;height:140px;object-fit:contain} .card.oos{opacity:.5}
+  .name{font-size:13px;line-height:1.3;height:3.9em;overflow:hidden;margin-top:6px}
+  .qty{font-size:12px;color:#777;height:1.3em} .price{font-weight:700;margin-top:4px} .unit{font-size:12px;color:#1a7f37;font-weight:600} s{color:#999;font-weight:400;font-size:12px}
+  .status{font-size:12px;margin-top:2px;color:#1a7f37} .oos .status{color:#c00}
+  .plat{position:absolute;top:8px;left:8px;color:#fff;font-size:11px;padding:2px 6px;border-radius:6px}
+  .top{background:linear-gradient(135deg,#fff7d6,#e9f9ee);border:2px solid #f0c330;border-radius:16px;padding:4px 16px 16px;box-shadow:0 4px 14px #f0c33033}
+  .top h2{margin-top:14px;color:#7a5a00}
+  .card:has(.best){outline:3px solid #1a7f37}
+  .best{position:absolute;top:8px;right:8px;background:#1a7f37;color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px}
+  .partial{font-size:11px;font-weight:600;color:#8a5300;background:#fff1d6;border-radius:6px;padding:3px 6px;margin-top:4px;line-height:1.35}
+  .card:has(.partial){opacity:.8}
+  .err{color:#a00;font-size:14px} .err img{display:block;max-width:420px;margin-top:8px;border:1px solid #ddd}
+  .wrap{overflow-x:auto} .help{font-size:12px;color:#777;margin:8px 0 0}
+  .basket{border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 1px 3px #0001;font-size:14px;min-width:100%}
+  .basket th,.basket td{padding:8px 10px;border-bottom:1px solid #eee;text-align:right;white-space:nowrap}
+  .basket th:first-child,.basket td:first-child{text-align:left;white-space:normal}
+  .basket th .dot{display:inline-block;margin-right:4px} .basket a{color:#06c}
+  .basket .na{color:#a8741a} .basket .low{background:#e3f6e8;color:#1a7f37;font-weight:700}
+  .basket .total td{font-weight:700;background:#fafafa} .basket td.win{background:#1a7f37;color:#fff}
+  .early td{white-space:normal;min-width:84px;vertical-align:top}
+  .basket small{display:block;font-weight:400;font-size:11px;color:#888} .basket td.win small{color:#d8f5df}
+  .offers .best{position:static;margin-left:4px} .offers td{white-space:normal}
+  h1.item{margin-top:48px;padding-top:14px;border-top:3px solid #ddd}
+  .pickwrap{flex:0 0 190px;display:flex;flex-direction:column;gap:6px} .pickwrap .card{flex:none}
+  .pickwrap select,.hidden select{width:100%;font-size:12px;padding:4px;border:1px solid #d6c27a;border-radius:6px;background:#fff}
+  .mine{font-size:11px;font-weight:600;color:#1a7f37;background:#e3f6e8;border-radius:6px;padding:3px 6px;margin-top:4px}
+  .hidden{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:#777;margin-top:8px}
+  .hidden select{width:auto}
+  .status2{font-size:15px;color:#7a5a00} .winner{font-size:18px;margin:8px 0 12px} .winner small{display:block;font-size:13px;color:#555;margin-top:4px}
+  .deal{margin:8px 0;line-height:2} .chip{display:inline-block;font-size:13px;line-height:1.4;background:#fff;border:1px solid #ddd;border-radius:14px;padding:3px 10px;margin:0 0 0 6px}
+  .deal .none{color:#777;font-size:13px} .deal ul,.help ul{margin:6px 0;padding-left:20px;font-size:12px;color:#555}
+  .apps{margin-top:12px;background:#fff;border:1px solid #ddd;border-radius:12px;padding:12px 16px} .apps summary{cursor:pointer;font-weight:600} .apps summary span{font-weight:400;font-size:13px;color:#a8741a}
+  .ready{background:#1a7f37;color:#fff;font-size:20px;font-weight:700;text-align:center;border-radius:12px;padding:12px;margin:8px 0;animation:ready .6s ease-in-out 6 alternate} .ready.check{background:#a8741a} @keyframes ready{to{opacity:.25}}
+  details.help{cursor:default} details.help summary{cursor:pointer}
+  .past{font-size:11px;color:#777;margin-top:2px} .past.good{color:#1a7f37;font-weight:600} .past.bad{color:#a8741a}
+  .use{font:inherit;font-size:11px;margin:0 0 0 6px;padding:0;border:0;background:none;color:#06c;cursor:pointer;text-decoration:underline} .chip.used{color:#999} .chip.used s{color:#999}
+  .tick{display:block;margin-top:4px;font-size:13px;font-weight:600;color:#1a7f37;cursor:pointer;white-space:nowrap} .tick input{width:16px;height:16px;vertical-align:-3px;cursor:pointer}
+  .split{font-size:15px;background:#fff;border:1px solid #f0c330;border-radius:12px;padding:10px 14px;margin:12px 0} .split small{display:block;color:#666;font-size:12px;margin-top:4px}
+  .chip.promo{border-color:#f0c330;background:#fffbe8;font-weight:600} .chip.on{border-color:#1a7f37;background:#e3f6e8;color:#1a7f37;font-weight:700}
+  .deal details{font-size:12px;color:#777;line-height:1.5} .deal img{max-width:560px;width:100%;border-radius:8px}
+`;
+
+const page = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(title)} — Quick commerce, ${esc(LOCATION.split(',')[0])}</title>
+<style>${CSS}</style></head><body>${body}</body></html>`;
+const stamp = () => `<div class="sub">${esc(LOCATION)} · ${new Date().toLocaleString('en-IN')}</div>`;
+
+const renderReport = (query, results) => renderPage([{ query, results }]);
+
+// The results page for one item or a shopping list. The top rows and basket table are drawn in the browser
+// (CLIENT below) from DATA, so picking a different product in a dropdown re-ranks and re-totals instantly.
+// `cart` = { token } while the tool can check carts for this page; `live` = a finished cart check to show.
+function renderPage(items, cart = null, live = null) {
+  const data = items.map(it => ({ ...rankItem(it.query, it.results), count: it.count || 1 }));
+  const history = loadHistory();
+  for (const it of data) for (const a of it.apps) for (const x of a.products) x.past = pastPrice(history, a.name, x);
+  const multi = items.length > 1;
+  const topBox = i => `<section class="top"><h2>🏷️ Top match on each app, cheapest first</h2><div id="top${i}"></div>
+<p class="help">Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p></section>`;
+  const offersBox = `<section class="top offers"><h2>💰 What you'd actually pay</h2><div id="offers"></div></section>
+<section class="top deals"><h2>🎁 Offers for this cart</h2><div id="deals"></div></section>`;
+  const body = multi
+    ? `<h1>Shopping list · ${items.length} items</h1>${stamp()}${offersBox}
+<section class="top"><h2>🧺 Basket: item prices on each app</h2><div id="basket"></div></section>
+${items.map((it, i) => `<h1 class="item" id="item${i}">${i + 1}. “${esc(it.query)}”${times(it)}</h1>${topBox(i)}${appRows(it.results)}`).join('')}`
+    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
+  const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
+  return page(items.map(it => it.query).join(', '),
+    `${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))};\n${PAY}\n${CLIENT}</script>`);
+}
+
+// Shown while searching: each app's pick and price as soon as that app answers.
+function progressPage(items, all, done) {
+  const cell = (it, p) => {
+    const a = it.apps.find(x => x.name === p.name), x = a?.products[a.pick];
+    if (!a) return '<td class="na">⏳</td>';
+    if (!x || x.status !== 'available') return '<td class="na">—</td>';
+    const ok = !x.partial, low = Math.min(...it.apps.map(b => b.products[b.pick]).filter(y => y && y.status === 'available' && !y.partial).map(y => y.price));
+    return `<td class="${ok && x.price === low ? 'low' : ok ? '' : 'na'}">${rs(x.price)}${ok ? '' : ' ⚠'}<small>${esc(x.name.slice(0, 40))}${x.qty ? ' · ' + esc(x.qty) : ''}</small></td>`;
+  };
+  const rows = items.map((q, i) => ({ q: q + times(all[i]), n: done[i], apps: rankItem(q, all[i].results.filter(Boolean)).apps }));
+  return page('Searching…', `<h1>Searching ${items.length > 1 ? `${items.length} items` : `“${esc(items[0])}”`} on ${PLATFORMS.length} apps…</h1>${stamp()}
+<section class="top"><h2>⚡ Prices so far</h2><div class="wrap"><table class="basket early"><tr><th>Item</th>${PLATFORMS.map(p => `<th><span class="dot" style="background:${p.color}"></span>${esc(p.name)}</th>`).join('')}</tr>
+${rows.map(r => `<tr><td>${esc(r.q)}<small>${r.n === PLATFORMS.length ? '✓ all apps' : `⏳ ${r.n} of ${PLATFORMS.length} apps`}</small></td>${PLATFORMS.map(p => cell(r, p)).join('')}</tr>`).join('')}</table></div>
+<p class="help">Prices for one of each item, without fees, and a pick can still change as more apps answer. Green = lowest so far, ⚠ = not an exact match. Nothing is added to any cart: you choose that on the results page. A small Instamart window opens in the corner for each item and closes by itself; just don't cover it.</p></section>`)
+    .replace('<head>', '<head><meta http-equiv="refresh" content="2">');
+}
+
+// Every app's own results, as found: folded into one box, so the next item is close. An app that failed is named on the box.
+function appRows(results) {
+  const failed = results.filter(r => r.error).map(r => r.name);
+  return `<details class="apps"><summary>All results from each app (${results.reduce((n, r) => n + r.products.length, 0)} products)${failed.length ? ` <span>⚠ no results from ${esc(failed.join(', '))}</span>` : ''}</summary>${results.map(r => `
+<h2><span class="dot" style="background:${r.color}"></span>${esc(r.name)} <a href="${esc(r.url)}" target="_blank">open search ↗</a></h2>
+${r.error
+    ? `<div class="err">${esc(r.error)}${r.screenshot ? `<img src="data:image/jpeg;base64,${r.screenshot}">` : ''}</div>`
+    : `<div class="row">${r.products.map(p => card(p, r)).join('')}</div>`}`).join('')}</details>`;
+}
+
+// Runs in the results page: draws each item's top row (with a product dropdown per app) and the basket
+// table from DATA, and redraws them when you pick a product. Picks are saved in the browser (localStorage)
+// per item + app, so searching the same item again starts from your pick.
+const CLIENT = String.raw`
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const rs = n => '₹' + n.toLocaleString('en-IN');
+const KEY = (it, app) => 'qcpick|' + it.query.trim().toLowerCase() + '|' + app.name;
+for (const it of DATA) for (const app of it.apps) {
+  app.auto = app.pick; app.chosen = false;
+  const saved = localStorage.getItem(KEY(it, app));
+  if (saved === '__none') { app.pick = -1; app.chosen = true; }
+  else if (saved) { const k = app.products.findIndex(p => p.name === saved); if (k >= 0) { app.pick = k; app.chosen = true; } }
+}
+// An app's current pick; your own pick always counts as the exact match.
+const entry = app => {
+  const p = app.products?.[app.pick];
+  return p && { app, p, exact: app.chosen || !p.partial, wrongName: !app.chosen && p.wrongName, offSize: !app.chosen && p.offSize };
+};
+const ok = e => e && e.p.status === 'available' && e.exact; // what counts toward totals
+function choose(i, a, value) {
+  const it = DATA[i], app = it.apps[a];
+  if (value === 'auto') { localStorage.removeItem(KEY(it, app)); app.pick = app.auto; app.chosen = false; }
+  else if (value === 'none') { localStorage.setItem(KEY(it, app), '__none'); app.pick = -1; app.chosen = true; }
+  else { app.pick = +value; app.chosen = true; localStorage.setItem(KEY(it, app), app.products[app.pick].name); }
+  render();
+  if (ticked(app.name)) fillCart(app.name, jobOf(app.name)); // its cart holds the old pick
+}
+const picker = (i, a) => {
+  const app = DATA[i].apps[a];
+  return '<select onchange="choose(' + i + ',' + a + ',this.value)">'
+    + '<option value="auto"' + (app.chosen ? '' : ' selected') + '>Auto pick' + (app.chosen ? '' : ' ✓') + '</option>'
+    + app.products.map((p, k) => '<option value="' + k + '"' + (app.chosen && app.pick === k ? ' selected' : '') + '>'
+      + esc(rs(p.price) + ' · ' + p.name + (p.qty ? ' · ' + p.qty : '') + (p.status !== 'available' ? ' (out of stock)' : '')) + '</option>').join('')
+    + '<option value="none"' + (app.chosen && app.pick < 0 ? ' selected' : '') + '>✗ Not on this app</option></select>';
+};
+// Today's price against the earlier days it was seen.
+const dayName = d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+function pastNote(p) {
+  const h = p.past;
+  if (!h) return '';
+  if (p.price < h.low) return '<div class="past good">📉 Lowest yet: was ' + rs(h.low) + ' on ' + dayName(h.lowOn) + '</div>';
+  if (p.price > h.low) return '<div class="past' + (p.price > h.low * 1.05 ? ' bad' : '') + '">' + r2(p.price - h.low) + ' more than on ' + dayName(h.lowOn) + ' (' + rs(h.low) + ')</div>';
+  return '<div class="past">' + (h.last > p.price ? 'Back to your lowest, as on ' + dayName(h.lowOn) : 'Same as on ' + dayName(h.lastOn) + ', your lowest') + '</div>';
+}
+function topRow(it, i) {
+  const list = it.apps.map(entry).filter(Boolean).sort((a, b) => (a.p.status !== 'available') - (b.p.status !== 'available')
+    || a.wrongName - b.wrongName || a.offSize - b.offSize
+    // cheapest per kg / litre first; products with no size listed come after those with one
+    || (a.p.unit == null) - (b.p.unit == null) || (a.p.unit != null ? a.p.unit - b.p.unit : a.p.cost - b.p.cost));
+  const cards = list.map((e, n) => {
+    const a = it.apps.indexOf(e.app), oos = e.p.status !== 'available';
+    return '<div class="pickwrap"><a class="card' + (oos ? ' oos' : '') + '" href="' + esc(e.p.link) + '" target="_blank">'
+      + '<span class="plat" style="background:' + e.app.color + '">' + esc(e.app.name) + '</span>'
+      + (n === 0 && ok(e) ? '<span class="best">Cheapest</span>' : '')
+      + '<img src="' + esc(e.p.image) + '" loading="lazy" referrerpolicy="no-referrer">'
+      + '<div class="name">' + esc(e.p.name) + '</div><div class="qty">' + esc(e.p.qty) + '</div>'
+      + (!e.exact ? '<div class="partial">⚠ Not an exact match: ' + esc(e.p.note) + ' · pick the right one below</div>'
+        : e.app.chosen ? '<div class="mine">✓ Your pick</div>' : '')
+      + '<div class="price">' + rs(e.p.price) + ' ' + (e.p.mrp ? '<s>' + rs(e.p.mrp) + '</s>' : '') + '</div>'
+      + (e.p.unit != null ? '<div class="unit">' + rs(Math.round(e.p.unit)) + ' per ' + e.p.unitLabel + '</div>' : '<div class="unit">size not listed</div>')
+      + pastNote(e.p) + '<div class="status">' + (oos ? 'Out of stock' : 'In stock') + '</div></a>' + picker(i, a) + '</div>';
+  }).join('');
+  // Apps left out (you chose "Not on this app") can be added back here.
+  const left = it.apps.map((app, a) => ({ app, a })).filter(x => x.app.pick < 0 && x.app.products.length);
+  return '<div class="row">' + cards + '</div>' + (left.length ? '<div class="hidden">Not counted: '
+    + left.map(x => '<span>' + esc(x.app.name) + ' ' + picker(i, x.a) + '</span>').join('') + '</div>' : '');
+}
+function basket() {
+  const all = DATA.flatMap(it => it.apps);
+  const apps = [...new Set(all.map(a => a.name))];
+  const at = (it, name) => entry(it.apps.find(a => a.name === name) || {});
+  const round = n => Math.round(n * 100) / 100;
+  const mix = DATA.map(it => it.apps.map(entry).filter(ok).reduce((a, b) => (!a || b.p.price < a.p.price ? b : a), null));
+  const totals = apps.map(name => {
+    const got = DATA.map(it => at(it, name)).filter(ok);
+    return { name, n: got.length, sum: round(DATA.reduce((s, it) => { const e = at(it, name); return ok(e) ? s + e.p.price * it.count : s; }, 0)) };
+  });
+  const winner = totals.filter(t => t.n === DATA.length).reduce((a, b) => (!a || b.sum < a.sum ? b : a), null);
+  const cell = (e, i) => !e ? '<td class="na">—</td>' : e.p.status !== 'available' ? '<td class="na">out of stock</td>'
+    : '<td class="' + (!e.exact ? 'na' : e === mix[i] ? 'low' : '') + '" title="' + esc(e.p.name + ' · ' + e.p.qty + (e.exact ? '' : ' · ' + e.p.note)) + '">'
+      + rs(round(e.p.price * DATA[i].count)) + (e.exact ? '' : ' ⚠') + (DATA[i].count > 1 ? '<small>' + DATA[i].count + ' × ' + rs(e.p.price) + '</small>' : '') + '</td>';
+  const color = name => all.find(a => a.name === name).color;
+  return '<div class="wrap"><table class="basket"><tr><th>Item</th>'
+    + apps.map(n => '<th><span class="dot" style="background:' + color(n) + '"></span>' + esc(n) + '</th>').join('') + '<th>Cheapest at</th></tr>'
+    + DATA.map((it, i) => '<tr><td><a href="#item' + i + '">' + esc(it.query) + '</a>' + (it.count > 1 ? ' <b>× ' + it.count + '</b>' : '') + '</td>' + apps.map(n => cell(at(it, n), i)).join('')
+      + '<td>' + (mix[i] ? rs(round(mix[i].p.price * it.count)) + '<small>' + esc(mix[i].app.name) + '</small>' : '<span class="na">no exact match</span>') + '</td></tr>').join('')
+    + '<tr class="total"><td>Basket total</td>' + totals.map(t => '<td class="' + (t === winner ? 'win' : '') + '">' + (t.n ? rs(t.sum) : '—')
+      + '<small>' + (t === winner ? 'cheapest full basket' : t.n < DATA.length ? t.n + ' of ' + DATA.length + ' items' : 'all items') + '</small></td>').join('')
+    + '<td>' + (mix.every(Boolean) ? rs(round(mix.reduce((s, e, i) => s + e.p.price * DATA[i].count, 0))) : '—') + '<small>buying each where cheapest</small></td></tr></table></div>'
+    + '<p class="help">Green = cheapest for that item. ⚠ = not an exact match (hover to see why) and not counted; fix it with the dropdowns under each item. Click an item for its full results.</p>';
+}
+// ---- Real cart totals: for each app you tick, the tool empties its cart, adds these products and reads the bill and
+// offers. With several ticked, the items stay only in the cheapest one's cart. LIVE is what it found (null until a tick).
+let LIVE = null;
+const appNames = [...new Set(DATA.flatMap(it => it.apps.map(a => a.name)))];
+const colorOf = name => DATA.flatMap(it => it.apps).find(a => a.name === name).color;
+const got = name => DATA.map(it => entry(it.apps.find(a => a.name === name) || {}));
+// You can tick every app that has a product in stock for each item; one that is not an exact match is marked as different.
+const inStock = e => e && e.p.status === 'available';
+const ticked = name => !!(LIVE && LIVE.apps && LIVE.apps[name]);
+const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); // what decides an app's cart total
+const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
+const r2 = n => rs(Math.round(n * 100) / 100);
+const offerText = o => (o.kind === 'pct' ? o.value + '% off' + (o.max ? ' up to ' + rs(o.max) : '') : rs(o.value) + (o.promo ? ' cashback' : ' off'))
+  + (o.bank ? ' with ' + o.bank + (o.cardType ? ' ' + o.cardType + ' card' : '') : o.promo ? '' : ' coupon') + (o.min ? ' above ' + rs(o.min) : '');
+// Your own offers plus everything read from the carts and home pages this time.
+const walletNow = () => ({ cards: WALLET.cards, used: WALLET.used || {}, offers: WALLET.offers.concat(LIVE ? Object.values(LIVE.results).flatMap(r => r.offers || []) : [], LIVE ? Object.values(LIVE.promos).flat() : []) });
+function payRows() {
+  const w = walletNow();
+  return appNames.map(name => {
+    // an app keeps the total read from its cart for as long as its own picks stay the same
+    const items = got(name), job = jobOf(name), sent = LIVE && LIVE.apps && LIVE.apps[name];
+    const same = job.length && sent && cartOf(job) === cartOf(sent), live = same && LIVE.results[name];
+    if (!job.length) return { name, why: 'found nothing in stock for ' + DATA.filter((it, i) => !inStock(items[i])).map(it => it.query).join(', ') };
+    const sum = Math.round(items.reduce((s, e, i) => s + e.p.price * DATA[i].count, 0) * 100) / 100;
+    if (live && /^only \d/.test(live.error || '')) return { name, why: live.error }; // it won't sell you that many
+    if (live && live.bill && !live.error) {
+      const r = payBest(name, live.bill.items, live.bill.fees, w, live.stack);
+      return { name, ...r, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; '), bill: live.bill, short: Math.max(0, live.bill.minOrder - live.bill.items) };
+    }
+    if ((live && live.error) || !ticked(name)) {
+      // no total from its cart (not ticked, or it could not be read): what it would cost with the fees seen before
+      const fee = seenFees(name).filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0];
+      return { name, ...payBest(name, sum, fee ? fee.fees : 0, w, false), [live ? 'est' : 'guess']: live ? live.error : true, noFee: !fee, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; ') };
+    }
+    return { name, ...payBest(name, sum, 0, w, false), step: same && LIVE.running ? LIVE.step[name] || 'waiting' : 'not checked: the tool has stopped, so search again' };
+  });
+}
+function offersTable() {
+  const all = payRows(), done = all.filter(r => r.bill).sort((a, b) => (a.short > 0) - (b.short > 0) || !!a.differs - !!b.differs || a.net - b.net);
+  const guess = all.filter(r => r.guess).sort((a, b) => a.noFee - b.noFee || !!a.differs - !!b.differs || a.net - b.net); // fees not known: last, its cost is too low
+  const any = appNames.some(ticked), est = all.filter(r => r.est), waiting = all.filter(r => r.step), failed = all.filter(r => r.why);
+  const best = done.find(r => !r.short), running = LIVE && LIVE.running;
+  const redo = running && (LIVE.settled || LIVE.read), busy = waiting.map(r => r.name).join(', ');
+  // everything is read and tidied: flashes a few times, then stays. Not in a saved page, whose carts may have changed since.
+  const finished = any && CART && LIVE.settled && !running && !LIVE.gone;
+  const ready = !finished ? '' : best && LIVE.keep === best.name && !LIVE.keepNote ? '<div class="ready">✅ Ready to order on ' + esc(best.name) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
+  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
+    + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one.</small></p>';
+  const head = (LIVE && LIVE.gone ? '<p class="help">The tool has stopped (it waits 30 minutes after a search). Search again to fill a cart.</p>' : '') + invite + ready
+    + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart, now the cheapest.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
+    + (best ? '<p class="winner">' + (redo && !LIVE.read ? 'Cheapest so far: <b>' : done.length > 1 ? '✅ Cheapest of the ' + done.length + ' you ticked: <b>' : '✅ <b>') + esc(best.name) + '</b>, effectively <b>' + r2(best.net) + '</b>' + (best.card ? ', paying with ' + esc(best.card.name) : '') + '.<small>'
+      + (redo ? '' : (LIVE.keep === best.name && !LIVE.gone ? 'Your items are waiting in its cart' + (LIVE.keepNote || done.length < 2 ? '. ' : '; the tool took them back out of the other apps. ') + 'Check the cart and pay there yourself. ' : '') + esc(LIVE.keepNote || '')) + '</small></p>' : '')
+    + (best && best.differs && !running ? '<p class="help">⚠ ' + esc(best.name) + ' does not have every item exactly as you asked: ' + esc(best.differs) + '.</p>' : '')
+    // an app that could beat the winner, or has the exact items the winner lacks, but whose cart could not be read
+    + (running ? '' : est.filter(r => !r.differs && best && (best.differs || r.net < best.net)).map(r => '<p class="help">⚠ <b>' + esc(r.name) + '</b> has every item you asked for, at about ' + r2(r.net) + ', but the tool could not check its cart. Look there before you pay.</p>').join(''));
+  const row = r => '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (CART && !(LIVE && LIVE.gone) ? '<label class="tick"><input type="checkbox" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + '> Add to cart</label>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
+    + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + (r.guess ? '<small>estimate</small>' : '') : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
+        + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
+    + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>').join('<br>') || '—')
+    + (r.next ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + '<small>' + r.rate + '% back</small>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
+    + (r.back || r.promoBack ? r2(r.back + r.promoBack) + '<small>' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '</small>' : '—')
+    + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
+  return head + biggerBox(best, done) + splitBox(best) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>'
+    + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
+    + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
+    + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
+    + '<details class="help"><summary>💳 What each of your cards gives back</summary><ul>' + WALLET.cards.map(c => '<li><b>' + esc(c.name) + '</b>: counted as ' + c.rate + '%'
+      + (c.special && c.special.app && c.special.rate ? ', ' + c.special.rate + '% on ' + esc(c.special.app) : '') + (c.note ? '. ' + esc(c.note) : '') + '</li>').join('') + '</ul></details>';
+}
+// App-wide cashback and the card offers you can use, each with how far this cart is from it.
+function dealsBox() {
+  const w = walletNow(), rows = payRows();
+  const groups = appNames.map(name => {
+    const r = rows.find(x => x.name === name) || {}, items = r.items ?? r.sum;
+    const list = w.offers.filter(o => (o.app === name || o.app === 'Any') && w.cards.concat([null]).some(c => fits(c, o))).sort((a, b) => !!b.promo - !!a.promo || a.min - b.min);
+    const live = LIVE && LIVE.results[name], texts = new Set(list.map(o => o.text));
+    const others = ((live && live.seen) || []).concat(LIVE ? (LIVE.promos[name] || []).map(o => o.text) : []).filter((t, i, all) => !texts.has(t) && all.indexOf(t) === i);
+    if (!list.length && (!live || (!live.bill && !others.length))) return '';
+    const img = (list.find(o => o.img) || {}).img;
+    return '<div class="deal"><b><span class="dot" style="display:inline-block;background:' + colorOf(name) + '"></span> ' + esc(name) + '</b>'
+      + list.slice(0, 8).map(o => { const key = offerKey(o), gone = w.used[key];
+        const link = o.promo || !CART || (LIVE && LIVE.gone) ? '' : '<button class="use" data-key="' + esc(key) + '">' + (gone ? 'undo' : 'I\'ve used this') + '</button>';
+        if (gone) return '<span class="chip used"><s>' + esc(offerText(o)) + '</s> used ' + dayName(gone) + link + '</span>';
+        const used = r.promo === o || (r.used || []).includes(o), more = items == null ? null : o.min - items;
+        return '<span class="chip' + (used ? ' on' : '') + (o.promo ? ' promo' : '') + '">' + esc(offerText(o)) + (used ? ' ✓ counted' : more > 0 ? ' · add ' + r2(more) : '') + link + '</span>'; }).join('')
+      + (list.length ? '' : '<span class="none">' + (others.length ? 'Nothing for your cards and items.' : 'No offers shown in its cart.') + '</span>')
+      + (others.length ? '<details><summary>' + others.length + ' other offer' + (others.length > 1 ? 's' : '') + ' you can\'t use here (other cards, wallets or products)</summary><ul>' + others.map(t => '<li>' + esc(t) + '</li>').join('') + '</ul></details>' : '')
+      + (img ? '<details><summary>see the app\'s banner</summary><img src="' + esc(img) + '" referrerpolicy="no-referrer"></details>' : '') + '</div>';
+  }).join('');
+  return groups || '<p class="help">' + (LIVE && LIVE.running ? 'Reading each app\'s offers…' : 'No offers found yet that your cards can use.') + '</p>';
+}
+// The tool keeps running for 30 minutes after a search; the page asks it to fill a cart and watches its progress.
+const ask = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify({ token: CART.token, ...body }) }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+// "I've used this" on an offer: it stops counting, here and in later searches, until you undo it.
+document.getElementById('deals').addEventListener('click', async e => {
+  const key = e.target.dataset && e.target.dataset.key;
+  if (!key) return;
+  const used = { ...WALLET.used }, on = !used[key];
+  if (on) used[key] = new Date().toLocaleDateString('en-CA'); else delete used[key];
+  WALLET.used = used;
+  renderPay();
+  const n = ++sent;
+  try { const s = await ask('/used', { key, used: on }); if (n === sent && s.apps) LIVE = s; } catch { if (LIVE) { LIVE.running = false; LIVE.gone = true; } }
+  renderPay();
+  watch();
+});
+// The cheapest way to buy the list from two apps. Fees for part of the list come from real carts seen before: the largest
+// one that was no bigger than this, since fees only fall as a cart grows. No such cart seen = not suggested.
+const seenFees = name => (FEES[name] || []).concat(LIVE && LIVE.results[name] && LIVE.results[name].bill && !LIVE.results[name].error ? [LIVE.results[name].bill] : []);
+let splitKey = '', splitFound = null;
+function splitOrder() {
+  if (DATA.length < 2) return null;
+  const w = walletNow(), at = appNames.map(n => got(n).map(e => (ok(e) ? e.p : null)));
+  const key = JSON.stringify([at.map(l => l.map(p => p && [p.name, p.price])), w, appNames.map(seenFees)]);
+  if (key === splitKey) return splitFound;
+  const memo = {}, N = DATA.length;
+  const pay = (a, sum) => {
+    const name = appNames[a], v = Math.round(sum * 100) / 100, k = a + ':' + v;
+    if (k in memo) return memo[k];
+    const seen = seenFees(name), near = seen.filter(f => f.items <= v).sort((x, y) => y.items - x.items)[0];
+    if (!near || v < Math.max(...seen.map(f => f.minOrder || 0))) return memo[k] = null;
+    return memo[k] = payBest(name, v, near.fees, w, !!(LIVE && LIVE.results[name] && LIVE.results[name].stack));
+  };
+  let best = null;
+  for (let a = 0; a < at.length; a++) for (let b = a + 1; b < at.length; b++) {
+    if (!at[a].every((p, i) => p || at[b][i])) continue;
+    // every way to share the items out; for long lists just each item where it is cheaper
+    const masks = N <= 10 ? Array.from({ length: 2 ** N - 2 }, (_, m) => m + 1) : [at[a].reduce((m, p, i) => m + (p && (!at[b][i] || p.price <= at[b][i].price) ? 2 ** i : 0), 0)];
+    for (const m of masks) {
+      let sa = 0, sb = 0, can = true;
+      for (let i = 0; i < N && can; i++) { const inA = Math.floor(m / 2 ** i) % 2, p = inA ? at[a][i] : at[b][i]; if (!p) can = false; else if (inA) sa += p.price * DATA[i].count; else sb += p.price * DATA[i].count; }
+      if (!can || !sa || !sb) continue;
+      const x = pay(a, sa), y = pay(b, sb);
+      if (x && y && (!best || x.net + y.net < best.net - 0.001)) best = { net: x.net + y.net, parts: [[a, x, 1], [b, y, 0]].map(([k, r, side]) => ({ name: appNames[k], r, items: DATA.map((it, i) => i).filter(i => Math.floor(m / 2 ** i) % 2 === side).map(i => ({ q: DATA[i].query, count: DATA[i].count, p: at[k][i] })) })) };
+    }
+  }
+  splitKey = key;
+  return splitFound = best;
+}
+function splitBox(best) {
+  if (DATA.length < 2 || !LIVE || !(LIVE.read || LIVE.settled)) return '';
+  const s = splitOrder();
+  if (!s || (best && s.net > best.net - 1)) return best ? '<p class="help">🔀 Splitting the list between two apps ' + (s ? 'is not cheaper: ' + r2(s.net) + ' at best' : 'could not be worked out: no fees seen yet for carts that small') + '.</p>' : '';
+  return '<div class="split">🔀 <b>' + (best ? 'Cheaper from two apps: about ' + r2(s.net) + ', saving ' + r2(best.net - s.net) : 'No single app has everything. Cheapest from two apps: about ' + r2(s.net)) + '</b>'
+    + s.parts.map(x => '<div><span class="dot" style="display:inline-block;background:' + colorOf(x.name) + '"></span> <b>' + esc(x.name) + '</b>, ' + r2(x.r.net) + ': ' + x.items.map(i => '<a href="' + esc(i.p.link) + '" target="_blank">' + esc(i.q) + '</a> ' + (i.count > 1 ? i.count + ' × ' : '') + rs(i.p.price)).join(', ')
+      + '<small>' + r2(x.r.items) + ' + ' + (x.r.fees ? r2(x.r.fees) + ' fees' : 'no fees') + (x.r.off ? ' − ' + r2(x.r.off) + ' offer' : '') + (x.r.back + x.r.promoBack ? ' − ' + r2(x.r.back + x.r.promoBack) + ' cashback' : '') + (x.r.card ? ', paying with ' + esc(x.r.card.name) : '') + '</small></div>').join('')
+    + '<small>Fees are estimated from carts the tool has seen before. ' + (best ? 'Your full list is in the ' + esc(best.name) + ' cart, so to split it, take these items out there and add them on the other app yourself.' : 'Add these yourself.') + '</small></div>';
+}
+// "Add ₹40 more and pay less": where a slightly bigger cart costs less in all than the cheapest one does now. It only goes
+// by what today's bill says about free delivery and the minimum order, and by the offers' own minimums: fees change with
+// the hour, so a fee seen another day could promise a saving that isn't there.
+function bigger(best, rows) {
+  const w = walletNow();
+  let found = null;
+  for (const r of rows) {
+    if (r.differs && !(best && best.differs)) continue;
+    const bill = r.bill, stack = LIVE.results[r.name].stack;
+    const at = add => { // the cost with that many rupees more in the cart
+      const free = bill.freeDelivery && add >= bill.freeDelivery ? bill.feeLines.filter(f => /deliver|^fees$/i.test(f.name)).reduce((s, f) => s + f.amount, 0) : 0;
+      return payBest(r.name, r.items + add, Math.max(0, r.fees - free), w, stack);
+    };
+    const steps = [bill.freeDelivery].concat(w.offers.filter(o => o.app === r.name || o.app === 'Any').map(o => (o.min || 0) - r.items));
+    for (const step of steps) {
+      if (!(step > 0)) continue;
+      const more = Math.ceil(Math.max(step, r.short)), then = at(more);
+      if (!best || then.net > best.net - 1 || (found && then.net >= found.then.net - 0.001)) continue;
+      // one more of something on your list that still comes out cheaper
+      const extra = got(r.name).map((e, i) => ({ q: DATA[i].query, price: e.p.price })).filter(x => x.price >= more).sort((a, b) => a.price - b.price)[0];
+      const withIt = extra && at(extra.price);
+      found = { r, more, then, free: bill.freeDelivery && more >= bill.freeDelivery && r.fees, extra: withIt && withIt.net < best.net - 1 ? { ...extra, net: withIt.net } : null };
+    }
+  }
+  return found;
+}
+function biggerBox(best, rows) {
+  if (!LIVE || LIVE.running) return '';
+  const h = bigger(best, rows);
+  if (!h) return '';
+  const gains = (h.free ? ['cheaper delivery'] : []).concat(h.then.used.concat(h.then.promo || []).filter(o => !h.r.used.includes(o) && o !== h.r.promo).map(offerText));
+  return '<div class="split">💡 <b>Add ' + r2(h.more) + ' more on ' + esc(h.r.name) + ' and pay less in all: about ' + r2(h.then.net) + ' instead of ' + r2(best.net) + '</b>'
+    + '<small>' + (gains.length ? 'You would get: ' + gains.map(esc).join(' + ') + '. ' : '') + (h.extra ? 'For example one more “' + esc(h.extra.q) + '” (' + rs(h.extra.price) + '): about ' + r2(h.extra.net) + '. ' : '')
+    + (h.r === best ? 'Add it in the cart yourself' : 'Your items are in the ' + esc(best.name) + ' cart, so you would have to add everything on ' + esc(h.r.name) + ' yourself') + ', and check the total before you pay.</small></div>';
+}
+let sent = 0, watching = false; // sent: so an answer from before your latest pick is never shown
+document.getElementById('offers').addEventListener('change', e => {
+  const name = e.target.dataset.app;
+  if (name) fillCart(name, e.target.checked ? jobOf(name) : []);
+});
+// You ticked an app, or changed its pick while ticked: fill its cart with these items. No items = unticked: take them out.
+async function fillCart(name, items) {
+  if (!CART) return;
+  const n = ++sent;
+  LIVE = LIVE || { step: {}, results: {}, promos: {} };
+  LIVE.apps = { ...LIVE.apps };
+  if (items.length) LIVE.apps[name] = items; else delete LIVE.apps[name];
+  delete LIVE.results[name];
+  LIVE.step[name] = 'waiting';
+  LIVE.running = true; // at once, so the page doesn't say it is ready while the tool hears about it
+  renderPay();
+  try { const s = await ask('/compare', { apps: { [name]: items } }); if (n === sent) LIVE = s; } catch { LIVE.running = false; LIVE.gone = true; }
+  renderPay();
+  watch();
+}
+async function watch() {
+  if (watching) return;
+  watching = true;
+  while (LIVE && LIVE.running) {
+    await new Promise(r => setTimeout(r, 2000));
+    const n = sent;
+    try { const s = await ask('/state'); if (n === sent) LIVE = s; } catch { LIVE.running = false; LIVE.gone = true; LIVE.keepNote = 'The tool stopped before finishing: check each cart yourself.'; }
+    renderPay();
+  }
+  watching = false;
+}
+function render() {
+  DATA.forEach((it, i) => { document.getElementById('top' + i).innerHTML = topRow(it, i); });
+  const b = document.getElementById('basket');
+  if (b) b.innerHTML = basket();
+  renderPay();
+}
+// Only what the cart checks change, so an open product dropdown is left alone while a check runs.
+function renderPay() {
+  document.getElementById('offers').innerHTML = offersTable();
+  const open = [...document.querySelectorAll('#deals details')].map(d => d.open);
+  document.getElementById('deals').innerHTML = dealsBox();
+  document.querySelectorAll('#deals details').forEach((d, i) => { d.open = !!open[i]; });
+}
+render();
+const resume = s => { LIVE = s; render(); };
+if (LIVE_DONE) resume(LIVE_DONE);
+// a reload picks up the carts already ticked
+else if (CART) ask('/state').then(s => { if (s.apps) { resume(s); watch(); } }, () => {});
+`;
+
+async function setup() {
+  console.log(`Opening every app. In each tab set your delivery location to "${LOCATION}" (log in if the app asks).`);
+  console.log('Close the browser window when you are done — the location is saved for future searches.');
+  const { browser, context } = await launch();
+  const [first] = context.pages();
+  for (const [i, p] of PLATFORMS.entries()) {
+    const page = i === 0 && first ? first : await context.newPage();
+    page.goto(p.home).catch(() => {});
+  }
+  await new Promise(r => browser.on('disconnected', r));
+  writeFileSync(SETUP_MARKER, new Date().toISOString());
+}
+
+// Searches one item, or several separated by commas ("amul milk 1 l, haldi 200 g, eggs"), one after another.
+async function search(input, showResults = openInChrome) {
+  // Each item once, even if typed twice (otherwise it is searched and totalled twice).
+  const list = [...new Map(input.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).map(parseItem)
+    .map(it => [it.query.toLowerCase().replace(/\s+/g, ' '), it])).values()];
+  const items = list.map(it => it.query);
+  const name = list.map(it => it.query + (it.count > 1 ? ` x${it.count}` : '')).join(', ');
+  // Open the results page first (it shows "Searching..." and reloads itself until the report is
+  // written), so the Instamart tab opened next lands beside it in the same Chrome window.
+  const token = randomBytes(16).toString('hex');
+  const server = await resultsServer(token);
+  const done = items.map(() => 0); // apps finished, per item
+  const all = list.map(it => ({ ...it, results: [] }));
+  // once the results are out, an app that answers late must not put the "Searching…" page back over them
+  let over = false;
+  const progress = () => { if (!over) server.show(progressPage(items, all, done)); };
+  mkdirSync(RESULTS_DIR, { recursive: true });
+  progress();
+  showResults(server.url);
+  const bridge = startBridge();
+  console.log(`Searching ${items.length} item${items.length > 1 ? 's' : ''} on ${PLATFORMS.length} apps...`);
+  // Every app goes through the list at its own pace, in one tab, so a slow app doesn't hold up the others.
+  const tool = launch();
+  tool.catch(() => {}); // reported below, by the first app that needs it
+  let left = PLATFORMS.length, late = () => {};
+  const tooLate = new Promise(r => { late = r; });
+  const lanes = PLATFORMS.map(async (p, k) => {
+    const page = p.viaExtension ? await new Promise(r => setTimeout(r, 1500)) // the results page's window opens first
+      : await tabFor((await tool).context, p);
+    for (const [i, query] of items.entries()) {
+      if (p.viaExtension) bridge.expect(query);
+      all[i].results[k] = p.viaExtension ? await searchViaExtension(bridge, p, query) : await searchPlatform(page, p, query);
+      done[i]++;
+      progress();
+    }
+    if (--left === 1) setTimeout(late, 20000); // only one app still searching: it gets 20 more seconds
+  });
+  await Promise.race([Promise.all(lanes), tooLate]);
+  over = true;
+  Promise.all(lanes).catch(() => {}); // a late app may still fail once the page is out
+  for (const a of all) PLATFORMS.forEach((p, k) => {
+    a.results[k] ??= { ...p, url: p.search(encodeURIComponent(a.query)), products: [], error: 'Took too long, so it was left out. Search again to include it.', screenshot: null };
+  });
+  await (await tool).browser.close(); // detach only: the cart check goes on in the same window and tabs
+  bridge.close();
+  for (const a of all) a.results = [...a.results];
+  saveJson(name, all);
+  writeReport(name, renderPage(all), false); // the copy to keep; the cart totals are added once checked
+  server.show(renderPage(all, { token })); // the open tab picks this up on its next reload
+  console.log('\nDone. Tick an app on the results page to fill its cart. This window waits up to 30 minutes for that; leave it open.');
+  await server.finished(live => writeReport(name, renderPage(all, null, live), false));
+}
+
+// Receives Instamart products from the Chrome extension. Listens on 127.0.0.1 only (this PC), during a search.
+// expect(query) sets the item being searched now; the extension only acts on that exact search.
+// With `add` ({ name, price }) the extension clicks that product's Add button instead of reading the results;
+// with `cart` ('empty' or 'read') it empties Instamart's cart, or sets how many of each item it holds (`want`) and sends
+// back the cart's bill and coupons.
+const BRIDGE_PORT = 9334;
+function startBridge() {
+  const onTop = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'on-top.ps1'), process.pid],
+    { stdio: 'ignore', windowsHide: true });
+  let query = '', add = null, cart = null, want = null, deliver = () => {}, job = null, asking = null;
+  const waiting = new Set(); // the extension's open questions "anything to open?"
+  const bridge = {
+    received: null, // the extension's reply: { products }, { added }, { emptied } or { cart, coupons }
+    expect(q, a = null, c = null, w = null) { query = q; add = a; cart = c; want = w; bridge.received = new Promise(r => { deliver = r; }); },
+    // Has the extension open a page without taking you away from your tab: in a small window in the corner (Instamart draws
+    // nothing in a tab that is out of view) or, with tab, in a tab behind yours. The results page must be open for that;
+    // if the extension doesn't ask within 4 seconds, the page opens as a normal tab.
+    open: (url, tab = false) => new Promise(done => {
+      job = { url, tab, done };
+      const mine = job;
+      const [ask] = waiting;
+      if (ask) return ask();
+      setTimeout(() => { if (job === mine) { job = null; openInChrome(url); done(); } }, 4000);
+    }),
+    close: () => { for (const ask of [...waiting]) ask(); server.close(); onTop.kill(); },
+  };
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/status') return res.end(JSON.stringify({ query, add, cart, want }));
+    if (req.method === 'GET' && req.url === '/next') { // answered when there is a page to open, or empty after 20 seconds
+      // Only the newest question stays open. The results page reloads every 2 seconds, and Chrome allows 6 open requests to
+      // one address: the questions of its earlier copies would leave no room for Instamart's own messages.
+      if (asking && !asking.writableEnded) asking.destroy();
+      asking = res;
+      const ask = () => {
+        waiting.delete(ask);
+        clearTimeout(timer);
+        const { url, tab, done } = job || {};
+        job = null;
+        res.end(JSON.stringify({ url, tab }));
+        done?.();
+      };
+      const timer = setTimeout(ask, 20000);
+      res.on('close', () => { waiting.delete(ask); clearTimeout(timer); });
+      return job ? ask() : waiting.add(ask);
+    }
+    if (req.method === 'POST' && req.url === '/instamart') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        // an answer from an earlier search's tab that was slow is not for this one
+        try { const reply = JSON.parse(body); if (reply.query === undefined || reply.query === query) deliver(reply); } catch {}
+        res.end('{}');
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  }).listen(BRIDGE_PORT, '127.0.0.1');
+  return bridge;
+}
+
+// Open the search in your own Chrome; the extension reads the page and sends the products back.
+async function searchViaExtension(bridge, p, query) {
+  const url = p.search(encodeURIComponent(query));
+  const result = { ...p, url, products: [], error: null, screenshot: null };
+  const attempt = seconds => {
+    bridge.open(url);
+    return Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]);
+  };
+  let products = (await attempt(15))?.products; // it normally answers in about 4 seconds
+  if (!products?.length) { // nothing came back: open it again, once
+    console.log(`  ${p.name.padEnd(17)} … no results, trying again`);
+    bridge.expect(query);
+    products = (await attempt(30))?.products;
+  }
+  if (Array.isArray(products) && products.length) result.products = products;
+  else result.error = products ? 'No products found on Instamart for this search.'
+    : 'Instamart data did not arrive. Check the QC Price Search extension is installed in Chrome (see the setup note), or click "open search".';
+  console.log(`  ${p.name.padEnd(17)} ${result.error ? '✗ ' + result.error : '✓ ' + result.products.length + ' items (via extension)'} · ${query}`);
+  return result;
+}
+
+const reportFile = query => join(RESULTS_DIR, query.replace(/[^\w]+/g, '_').slice(0, 60) + '.html');
+
+function writeReport(name, html, open = true) {
+  mkdirSync(RESULTS_DIR, { recursive: true });
+  const file = reportFile(name);
+  writeFileSync(file, html);
+  console.log(`\nReport: ${file}`);
+  if (open) openInChrome(file);
+}
+
+// Rebuild a results page from saved data, without searching again. JSON shape (as each search saves it):
+// { "items": [{ "query": "...", "results": { "Blinkit": [products] | "error text", ... } }] }
+// or, for one item: { "query": "...", "results": { ... } }
+function renderFromJson(path) {
+  const data = JSON.parse(readFileSync(path, 'utf8'));
+  const items = (data.items || [data]).map(({ query, count, results }) => ({
+    query, count,
+    results: PLATFORMS.filter(p => p.name in results).map(p => {
+      const r = results[p.name];
+      return { ...p, url: p.search(encodeURIComponent(query)), products: Array.isArray(r) ? r : [], error: Array.isArray(r) ? null : r };
+    }),
+  }));
+  writeReport(items.map(it => it.query).join(', '), renderPage(items));
+}
+
+// Saves a search's products (for re-rendering with --render, and for search suggestions).
+function saveJson(name, all) {
+  const history = loadHistory(); // before this search is saved, so a first run doesn't read it back as an old one
+  const items = all.map(({ query, count, results }) => ({
+    query, count, results: Object.fromEntries(results.map(r => [r.name, r.error ? r.error : r.products])),
+  }));
+  writeFileSync(reportFile(name).replace(/\.html$/, '.json'), JSON.stringify({ items }));
+  writeFileSync(HISTORY_FILE, JSON.stringify(addPrices(history, items, dayOf(Date.now()))));
+}
+
+// Instamart's cart is handled in your own Chrome by the extension: empty it, add each item, read the bill and coupons.
+const INSTAMART_CART = 'https://www.swiggy.com/instamart/cart';
+async function instamartCart(items, step) {
+  const p = PLATFORMS.find(x => x.name === 'Instamart');
+  const bridge = startBridge();
+  const visit = async (url, query, add, cart, seconds, want) => {
+    bridge.expect(query, add, cart, want);
+    bridge.open(url);
+    return Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]);
+  };
+  try {
+    step('emptying the cart');
+    const empty = await visit(INSTAMART_CART, '', null, 'empty', 60);
+    if (!empty) return { error: 'the Instamart extension did not answer: open chrome://extensions and press Reload on "QC Price Search"' };
+    if (!empty.emptied) return { error: 'could not empty the cart, so its total would be wrong' };
+    if (!items) return {}; // only emptying
+    for (const [i, it] of items.entries()) {
+      step(`adding ${i + 1} of ${items.length}`);
+      const reply = await visit(p.search(encodeURIComponent(it.query)), it.query, { name: it.name, price: it.price }, null, 60);
+      if (!reply?.added || /^no Add/.test(reply.added)) return { error: `could not add ${it.name}` };
+    }
+    step('reading delivery fee and offers');
+    const want = items.map(it => ({ name: it.name, price: it.price, count: it.count || 1 }));
+    const read = await visit(INSTAMART_CART, '', null, 'read', 60 + 2 * want.reduce((s, it) => s + it.count, 0), want);
+    if (read && !read.counted && want.some(it => it.count > 1)) return { error: 'the Instamart extension is an older version: open chrome://extensions and press Reload on "QC Price Search"' };
+    if (read?.limit) return { error: read.limit };
+    const bill = parseBill(read?.cart || '');
+    if (!bill) return { error: 'the cart did not show a bill' };
+    const expected = items.reduce((s, it) => s + it.price * (it.count || 1), 0);
+    if (Math.abs(bill.items - expected) > Math.max(5, expected * 0.1)) return { bill, error: `cart shows ₹${bill.items} for the items, expected ₹${expected}` };
+    const seen = [];
+    return { bill, offers: parseOffers(read.coupons || '', 'Instamart', 'cart', bill.items, seen), seen, stack: false };
+  } finally { bridge.close(); }
+}
+
+// A Windows notification, so you can do something else during the cart checks.
+const notify = (title, text) => spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'notify.ps1')],
+  { stdio: 'ignore', windowsHide: true, env: { ...process.env, QC_TITLE: title, QC_TEXT: text } }).on('error', () => {});
+
+// The app that is cheapest after fees, offers and cards, going by the carts read so far: { n: its name, net: the cost }.
+function cheapestApp({ apps, results, promos }) {
+  const wallet = loadWallet(), names = Object.keys(apps).filter(n => results[n]);
+  const offers = [...wallet.offers, ...Object.values(results).flatMap(r => r.offers || []), ...Object.values(promos).flat()];
+  return names.filter(n => results[n].bill && !results[n].error && results[n].bill.items >= results[n].bill.minOrder)
+    .map(n => ({ n, net: payBest(n, results[n].bill.items, results[n].bill.fees, { ...wallet, offers }, results[n].stack).net }))
+    .sort((a, b) => apps[b.n].every(i => i.exact) - apps[a.n].every(i => i.exact) || a.net - b.net)[0];
+}
+
+// Puts the list in the carts of the apps you ticked (`work.todo`), works out which of them is cheapest after fees, offers
+// and cards, and leaves the items only in that app's cart. An app ticked meanwhile starts at once, next to the others; one
+// already read keeps its total. `state` is what the results page shows meanwhile; `work.filled` is the apps whose carts
+// may hold items.
+async function compareCarts(state, work) {
+  const { browser, context } = await launch();
+  const step = name => text => { state.step[name] = text; };
+  const pages = {};
+  const pageFor = async n => (pages[n] ??= await tabFor(context, PLATFORMS.find(p => p.name === n)));
+  const fill = async (n, items, step) => {
+    work.filled.add(n);
+    if (n === 'Instamart') return instamartCart(items, step);
+    return cartFor(await pageFor(n), PLATFORMS.find(p => p.name === n), items, step);
+  };
+  for (const n of work.todo) if (n !== 'Instamart') await pageFor(n);
+  // the search tabs of apps you didn't tick are done
+  if (!state.settled) for (const p of PLATFORMS) if (!p.viaExtension && !pages[p.name]) {
+    for (const t of context.pages().filter(t => t.url().startsWith(new URL(p.home).origin))) await t.close().catch(() => {});
+  }
+  const readApp = async n => {
+    const items = state.apps[n];
+    if (!items) return;
+    const run = () => fill(n, items, step(n));
+    let r = await run().catch(run).catch(e => ({ error: e.message.split('\n')[0].slice(0, 120) })); // one retry
+    if (/^cart shows/.test(r.error || '') && state.apps[n] === items) r = await run().catch(() => r); // an item was missed or left over: start over once
+    if (state.apps[n] !== items) return; // you changed this pick or unticked the app meanwhile
+    state.results[n] = r;
+    if (r.bill && !r.error) saveFee(n, r.bill);
+    console.log(`  ${n.padEnd(17)} ${r.error ? '✗ ' + r.error : `✓ items ₹${r.bill.items} + fees ₹${r.bill.fees}, ${r.offers.length} offers`}`);
+  };
+  const readPromos = async n => { // the cashback banners on its home page, once
+    const p = PLATFORMS.find(x => x.name === n);
+    if (!p.viaExtension && !state.promos[n]) state.promos[n] = await readBanners(context, p).catch(() => []);
+  };
+  const busy = new Map();
+  do {
+    state.read = !work.todo.size;
+    while (work.todo.size || busy.size) {
+      for (const n of work.todo) if (!busy.has(n)) { // an app that is still busy with your earlier pick goes again after it
+        work.todo.delete(n);
+        busy.set(n, Promise.all([readApp(n), readPromos(n)]).finally(() => busy.delete(n)));
+      }
+      await Promise.race([...busy.values(), new Promise(r => setTimeout(r, 500))]);
+    }
+    state.read = true; // every total is in: the page names the cheapest while the carts are tidied
+    await settle();
+  } while (work.todo.size || work.again); // again: you unticked an app, or marked an offer as used, meanwhile
+  await browser.close().catch(() => {}); // detach only; the Chrome window stays open for you to pay
+
+  // Leaves the items only in the cheapest app's cart.
+  async function settle() {
+    work.again = false;
+    const { apps, results } = state, best = cheapestApp(state), keep = best?.n;
+    const left = [], notes = [];
+    if (keep && !work.filled.has(keep)) { // its items were taken out when another app was cheaper: put them back
+      state.moving = keep;
+      const r = await fill(keep, apps[keep], () => {}).catch(e => ({ error: e.message }));
+      if (r.error) notes.push(`Could not put your items back in ${keep}'s cart: add them there yourself.`);
+    }
+    await Promise.all([...work.filled].filter(n => n !== keep).map(async n => {
+      const emptied = n === 'Instamart'
+        ? /extension did not answer/.test(results[n]?.error || '') || !(await instamartCart(null, () => {}).catch(() => ({ error: 'x' }))).error
+        : await pageFor(n).then(p => emptyCart(p, n)).catch(() => false);
+      if (emptied) work.filled.delete(n); else left.push(n);
+      if (pages[n]) { await pages[n].close().catch(() => {}); delete pages[n]; }
+    }));
+    if (keep === 'Instamart') { const bridge = startBridge(); await bridge.open(INSTAMART_CART, true); bridge.close(); }
+    else if (keep) await pageFor(keep).then(p => showCart(p, keep)).catch(() => {});
+    if (left.length) notes.push(`Could not take the items back out of: ${left.join(', ')}. Please empty ${left.length > 1 ? 'those carts' : 'that cart'} yourself.`);
+    state.moving = null;
+    state.keep = keep || null;
+    state.keepNote = notes.join(' ');
+    state.settled = true;
+    if (!work.again && Object.keys(apps).length) notify(keep && !notes.length ? `✅ Ready to order on ${keep}` : 'The cart checks are finished', keep && !notes.length
+      ? `Effectively ₹${Math.round(best.net * 100) / 100}. Your items are in the cart: check it and pay there.` : 'Read the notes on the results page before you order.');
+    console.log(keep ? `\nCheapest: ${keep}. Your items are in its cart.` : '\nNo app holds your items.', state.keepNote);
+  }
+}
+
+// Serves the results page, and does its cart work until 30 minutes after the last one: /compare fills the carts of the apps it
+// is sent (the ones you ticked; no items = unticked), /state reports on it. Local only (127.0.0.1), and only for the page that carries this search's token. The page comes from
+// here and not from its file because Chrome stops pages opened from files from talking to programs on this PC.
+const CART_PORT = 9336;
+async function resultsServer(token) {
+  const url = `http://127.0.0.1:${CART_PORT}/`;
+  let html = '', onDone = () => {};
+  const state = { running: false, apps: null, step: {}, results: {}, promos: {} }, work = { todo: new Set(), filled: new Set() };
+  const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count]));
+  const check = () => {
+    if (!state.running) {
+      state.running = true;
+      console.log(`\nChecking carts: ${[...work.todo].join(', ') || 'no new ones'}...`);
+      compareCarts(state, work).catch(e => { work.todo.clear(); work.again = false; state.moving = null; state.keepNote = 'The cart check stopped: ' + e.message.split('\n')[0]; console.log(state.keepNote); })
+        .finally(() => { state.running = false; onDone(state); if (work.todo.size || work.again) check(); }); // ticked or unticked in its last moment
+    }
+  };
+  const server = createServer((req, res) => {
+    res.setHeader('Connection', 'close');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.headers.host !== `127.0.0.1:${CART_PORT}`) { res.statusCode = 403; return res.end(); }
+    if (req.method === 'GET' && req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(html); }
+    if (req.method === 'POST' && req.url === '/quit') { if (state.running) res.statusCode = 409; else server.close(); return res.end(); }
+    if (req.method !== 'POST' || !['/compare', '/state', '/used'].includes(req.url)) { res.statusCode = 404; return res.end(); }
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      let job = {};
+      try { job = JSON.parse(body); } catch {}
+      if (job.token !== token) { res.statusCode = 403; return res.end(); }
+      if (req.url === '/compare') {
+        state.apps ??= {};
+        for (const [n, items] of Object.entries(job.apps || {})) {
+          if (!PLATFORMS.some(p => p.name === n) || !Array.isArray(items)) continue;
+          const same = state.results[n] && !state.results[n].error && cartOf(items) === cartOf(state.apps[n]);
+          if (items.length) state.apps[n] = items; else delete state.apps[n];
+          if (same) continue; // already read with these products; a cart that failed is tried again
+          delete state.results[n];
+          state.step[n] = 'waiting';
+          if (items.length) work.todo.add(n); else { work.todo.delete(n); if (state.running) work.again = true; }
+        }
+        check();
+      }
+      if (req.url === '/used' && typeof job.key === 'string' && job.key.length < 200) { // you marked an offer as used, or undid it
+        const wallet = loadWallet(), used = { ...wallet.used };
+        if (job.used) used[job.key] = dayOf(Date.now()); else delete used[job.key];
+        saveWallet({ ...wallet, used });
+        // the cheapest app may be another one now: then the items move to its cart
+        if (state.running) work.again = true; else if (state.settled && (cheapestApp(state)?.n || null) !== state.keep) check();
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(state));
+    });
+  });
+  const closed = new Promise(r => server.on('close', r));
+  for (let i = 0; ; i++) { // an earlier search's server steps aside, unless it is in the middle of a cart check
+    await fetch(url + 'quit', { method: 'POST' }).catch(() => {});
+    const ok = await new Promise(r => { server.once('error', () => r(false)); server.listen(CART_PORT, '127.0.0.1', () => r(true)); });
+    if (ok) break;
+    if (i > 90) throw new Error('Another search is still checking carts. Wait for it to finish, then search again.');
+    if (!i) console.log('Waiting for the previous search to finish its cart check...');
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  return { url, show: h => { html = h; }, finished: save => {
+    let timer;
+    const wait = () => { clearTimeout(timer); timer = setTimeout(() => (state.running ? wait() : server.close()), 30 * 60 * 1000); timer.unref(); };
+    onDone = live => { save(live); wait(); };
+    wait();
+    return closed;
+  } };
+}
+
+// Suggestions for the search page: your past searches, and every product found in past searches
+// (from the saved results/*.json), with the apps it was seen on.
+function catalog() {
+  const queries = new Map(), products = new Map();
+  let files = [];
+  try { // oldest first, so the newest searches end up last ("Recent")
+    files = readdirSync(RESULTS_DIR).filter(f => f.endsWith('.json'))
+      .sort((a, b) => statSync(join(RESULTS_DIR, a)).mtimeMs - statSync(join(RESULTS_DIR, b)).mtimeMs);
+  } catch {}
+  for (const f of files) {
+    let data;
+    try { data = JSON.parse(readFileSync(join(RESULTS_DIR, f), 'utf8')); } catch { continue; }
+    for (const { query, results } of data.items || [data]) {
+      if (query) { queries.delete(query.toLowerCase().trim()); queries.set(query.toLowerCase().trim(), query.trim()); }
+      for (const [app, list] of Object.entries(results || {})) {
+        if (!Array.isArray(list)) continue;
+        for (const p of list) {
+          // A shorter search text: drop "(Tetra Pack)" and "| Pouch" parts, and commas (they separate items); add the size if the name has none.
+          let text = p.name.split('|')[0].replace(/\([^)]*\)|[,;]/g, ' ').replace(/\s+/g, ' ').trim();
+          if (p.qty && !/\d/.test(text)) text += ' ' + p.qty.replace(/\([^)]*\)|[,;]/g, '').replace(/^1 (pc|pack|unit)s?\s*/i, '').trim();
+          const key = text.toLowerCase();
+          const e = products.get(key) || { text, apps: [], price: p.price };
+          if (!e.apps.includes(app)) e.apps.push(app);
+          e.price = Math.min(e.price, p.price);
+          products.set(key, e);
+        }
+      }
+    }
+  }
+  return { queries: [...queries.values()], products: [...products.values()] };
+}
+
+// The search page: type items (commas between them), pick from suggestions, press Search.
+// Served on 127.0.0.1 only; a random token stops other web pages from starting searches.
+const UI_PORT = 9335;
+async function ui() {
+  const token = randomBytes(16).toString('hex');
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>
+  body{font-family:system-ui,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:48px 24px}
+  .box{max-width:760px;margin:auto} h1{margin:0 0 6px} .sub{color:#666;margin-bottom:20px}
+  .field{position:relative} input{width:100%;box-sizing:border-box;font-size:18px;padding:14px 16px;border:2px solid #f0c330;border-radius:12px;outline:none}
+  button{margin-top:12px;font-size:16px;font-weight:600;padding:12px 28px;border:0;border-radius:10px;background:#1a7f37;color:#fff;cursor:pointer}
+  #list{position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border-radius:12px;box-shadow:0 8px 24px #0002;overflow:hidden;z-index:2}
+  #list div{padding:9px 14px;cursor:pointer;display:flex;justify-content:space-between;gap:12px;font-size:15px}
+  #list div.on,#list div:hover{background:#fff7d6} #list small{color:#888;white-space:nowrap}
+  .tag{font-size:11px;color:#7a5a00;background:#fff1d6;border-radius:6px;padding:1px 6px;margin-right:6px}
+  .help{color:#777;font-size:13px;margin-top:14px;line-height:1.5} .recent span{display:inline-block;background:#fff;border:1px solid #ddd;border-radius:16px;padding:4px 10px;margin:4px 4px 0 0;cursor:pointer;font-size:13px}
+  #msg{margin-top:16px;font-size:16px} #picked div{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid #ddd;border-radius:16px;padding:3px 5px 3px 12px;margin:0 6px 8px 0;font-size:14px}
+  #picked button{margin:0;padding:0;width:26px;height:26px;border-radius:13px;font-size:16px;line-height:1;background:#eee;color:#1d1d1f} #picked b{min-width:16px;text-align:center}
+  details.wallet{margin-top:28px;background:#fff;border-radius:12px;padding:14px 18px;box-shadow:0 1px 4px #0001}
+  details.wallet summary{font-weight:700;font-size:16px;cursor:pointer}
+  .wallet table{border-collapse:collapse;width:100%;margin:10px 0 4px;font-size:13px} .wallet th{text-align:left;color:#666;font-weight:600;padding:4px}
+  .wallet td{padding:3px 4px} .wallet td input,.wallet td select{width:100%;box-sizing:border-box;font-size:13px;padding:5px 6px;border:1px solid #ccc;border-radius:6px}
+  .wallet .num{width:64px} .wallet .x{background:none;color:#b00;border:0;font-size:16px;cursor:pointer;padding:0 6px;margin:0}
+  .wallet .small{font-size:13px;padding:6px 12px;margin:6px 8px 0 0;background:#555} .wallet .from{color:#888;font-size:11px}
+</style></head><body><div class="box">
+<h1>Quick Commerce Search</h1><div class="sub">${esc(LOCATION)} · ${PLATFORMS.length} apps</div>
+<div id="picked"></div>
+<div class="field"><input id="q" placeholder="e.g. amul taaza milk 1 l, haldi 200 gm, eggs" autocomplete="off" autofocus><div id="list"></div></div>
+<button id="go">Search</button><div id="msg"></div>
+<p class="help">Separate several items with commas. For more than one of something press + above the box, or type x3 after it. Suggestions come from products found in your past searches; ↑ ↓ to move, Enter or click to pick.</p>
+<div class="recent" id="recent"></div>
+<details class="wallet" id="wallet"><summary>💳 My cards & offers</summary>
+<p class="help" style="margin-top:6px">Results show the price on each app after the best offer and card. Card % is the card's own cashback/rewards; "extra on" is a higher rate on one app.</p>
+<table id="cards"></table><button class="small" onclick="addCard()">+ Card</button>
+<p class="help">Offers: coupons (leave bank blank) and bank offers. Min cart = the offer only applies at or above that cart value. You only need to add offers the tool can't see: each search reads the apps' own coupons, card offers and cashback banners by itself.</p>
+<table id="offers"></table><button class="small" onclick="addOffer()">+ Offer</button>
+<div><button onclick="saveWallet()">Save cards & offers</button> <span id="wmsg"></span></div></details>
+</div>
+<script>
+const CAT = ${JSON.stringify(catalog()).replace(/</g, '\\u003c')}, TOKEN = '${token}';
+let W = ${JSON.stringify(loadWallet()).replace(/</g, '\\u003c')};
+const APPS = ${JSON.stringify(PLATFORMS.map(p => p.name))};
+const opt = (list, v) => list.map(a => '<option' + (a === v ? ' selected' : '') + '>' + a + '</option>').join('');
+const inp = (path, v, cls, type) => '<input class="' + (cls || '') + '" type="' + (type || 'text') + '" value="' + String(v ?? '').replace(/"/g, '&quot;') + '" oninput="setW(\\'' + path + '\\', this.value)">';
+function setW(path, v) { const k = path.split('.'); let o = W; while (k.length > 1) { const key = k.shift(); o = o[key] ??= {}; } o[k[0]] = v; }
+function drawWallet() {
+  document.getElementById('cards').innerHTML = '<tr><th>Card</th><th>Type</th><th>Cashback %</th><th>Extra on app</th><th>%</th><th>Note</th><th></th></tr>'
+    + W.cards.map((c, i) => '<tr><td>' + inp('cards.' + i + '.name', c.name) + '</td><td><select onchange="setW(\\'cards.' + i + '.type\\', this.value)">' + opt(['credit', 'debit'], c.type || 'credit') + '</select></td><td>' + inp('cards.' + i + '.rate', c.rate, 'num', 'number')
+      + '</td><td><select onchange="setW(\\'cards.' + i + '.special.app\\', this.value)"><option value="">—</option>' + opt(APPS, c.special?.app) + '</select></td><td>'
+      + inp('cards.' + i + '.special.rate', c.special?.rate ?? '', 'num', 'number') + '</td><td>' + inp('cards.' + i + '.note', c.note) + '</td><td><button class="x" onclick="W.cards.splice(' + i + ',1);drawWallet()">✕</button></td></tr>').join('');
+  document.getElementById('offers').innerHTML = W.offers.length ? '<tr><th>App</th><th>Bank (blank = coupon)</th><th>Type</th><th>Value</th><th>Min cart ₹</th><th>Max off ₹</th><th></th></tr>'
+    + W.offers.map((o, i) => '<tr><td><select onchange="setW(\\'offers.' + i + '.app\\', this.value)">' + opt(['Any', ...APPS], o.app) + '</select></td><td>' + inp('offers.' + i + '.bank', o.bank)
+      + (o.text ? '<div class="from">' + esc(o.from + ': ' + o.text) + '</div>' : '') + '</td><td><select onchange="setW(\\'offers.' + i + '.kind\\', this.value)"><option value="pct"' + (o.kind === 'pct' ? ' selected' : '') + '>% off</option><option value="flat"' + (o.kind === 'flat' ? ' selected' : '') + '>₹ off</option></select></td><td>'
+      + inp('offers.' + i + '.value', o.value, 'num', 'number') + '</td><td>' + inp('offers.' + i + '.min', o.min, 'num', 'number') + '</td><td>' + inp('offers.' + i + '.max', o.max, 'num', 'number')
+      + '</td><td><button class="x" onclick="W.offers.splice(' + i + ',1);drawWallet()">✕</button></td></tr>').join('') : '';
+}
+function addCard() { W.cards.push({ name: '', type: 'credit', rate: 1, special: null, note: '' }); drawWallet(); }
+function addOffer() { W.offers.push({ app: 'Any', bank: '', kind: 'pct', value: 10, min: 0, max: 0, text: '', from: 'you' }); drawWallet(); }
+async function saveWallet() {
+  const r = await fetch('/wallet', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN, wallet: W }) }).catch(() => null);
+  if (r && r.ok) { W = await r.json(); drawWallet(); }
+  document.getElementById('wmsg').textContent = r && r.ok ? 'Saved ✓' : 'Could not save: close this tab and click the desktop icon again.';
+}
+drawWallet();
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const q = document.getElementById('q'), list = document.getElementById('list');
+let shown = [], on = -1;
+const parts = () => q.value.split(',');
+// "milk x3" -> ["milk", 3]. Same rule as the tool's own.
+const split = t => { const m = t.trim().match(/^(.*\\S)\\s+[x×]\\s*(\\d{1,2})$/i); return m && +m[2] >= 1 && +m[2] <= 20 ? [m[1], +m[2]] : [t.trim(), 1]; };
+// Each item in the box, with − and + for how many you want. The text in the box stays the list that is searched.
+const picked = document.getElementById('picked');
+function drawPicked() {
+  picked.innerHTML = parts().map((t, i) => { const [name, n] = split(t); return name ? '<div>' + esc(name) + ' <button data-i="' + i + '" data-by="-1" aria-label="One less">−</button><b>' + n + '</b><button data-i="' + i + '" data-by="1" aria-label="One more">+</button></div>' : ''; }).join('');
+}
+picked.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const all = parts(), [name, n] = split(all[b.dataset.i]), now = Math.min(20, Math.max(1, n + +b.dataset.by));
+  all[b.dataset.i] = (+b.dataset.i ? ' ' : '') + name + (now > 1 ? ' x' + now : '');
+  q.value = all.join(','); drawPicked();
+});
+function suggest() {
+  const cur = split(parts().pop())[0].toLowerCase(), words = cur.split(/\\s+/).filter(w => w.length > 1);
+  if (!words.length) { list.innerHTML = ''; shown = []; return; }
+  const hit = t => words.every(w => t.toLowerCase().includes(w));
+  shown = [...CAT.queries.filter(hit).map(t => ({ text: t, past: true })),
+    ...CAT.products.filter(p => hit(p.text)).sort((a, b) => a.text.length - b.text.length)].slice(0, 8);
+  on = -1; draw();
+}
+function draw() {
+  list.innerHTML = shown.map((s, i) => '<div class="' + (i === on ? 'on' : '') + '" data-i="' + i + '"><span>'
+    + (s.past ? '<span class="tag">past search</span>' : '') + esc(s.text) + '</span>'
+    + (s.past ? '' : '<small>from ₹' + s.price + ' · ' + esc(s.apps.join(', ')) + '</small>') + '</div>').join('');
+}
+// Adds an item after the ones already in the box (once each).
+function add(before, text) {
+  const items = before.map(t => t.trim()).filter(Boolean);
+  if (!items.some(t => split(t)[0].toLowerCase() === split(text)[0].toLowerCase())) items.push(text);
+  q.value = items.join(', ') + ', '; drawPicked(); list.innerHTML = ''; shown = []; on = -1; q.focus();
+}
+const take = i => { const n = split(parts().pop())[1]; add(parts().slice(0, -1), shown[i].text + (n > 1 ? ' x' + n : '')); }; // replaces what you were typing
+q.addEventListener('input', () => { suggest(); drawPicked(); });
+q.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' && shown.length) { on = (on + 1) % shown.length; draw(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp' && shown.length) { on = (on - 1 + shown.length) % shown.length; draw(); e.preventDefault(); }
+  else if (e.key === 'Enter') { e.preventDefault(); on >= 0 ? take(on) : go(); }
+  else if (e.key === 'Escape') { list.innerHTML = ''; shown = []; }
+});
+list.addEventListener('mousedown', e => { const d = e.target.closest('[data-i]'); if (d) { e.preventDefault(); take(+d.dataset.i); } });
+document.getElementById('recent').innerHTML = CAT.queries.length ? 'Recent: ' + CAT.queries.slice(-12).reverse()
+  .map(t => '<span>' + esc(t) + '</span>').join('') : '';
+document.getElementById('recent').addEventListener('click', e => { if (e.target.tagName === 'SPAN') add(parts(), e.target.textContent); });
+document.getElementById('go').onclick = () => go();
+async function go() {
+  const query = q.value.split(',').map(s => s.trim()).filter(Boolean).join(', ');
+  if (!query) return;
+  document.getElementById('go').disabled = true;
+  const r = await fetch('/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN, query }) }).catch(() => null);
+  if (r && r.ok) location.replace((await r.json()).url); // the results take this tab's place
+  else document.getElementById('msg').textContent = 'Could not start the search. Close this tab and click the desktop icon again.';
+}
+</script></body></html>`;
+
+  const job = await new Promise(resolve => {
+    const server = createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.end(html);
+      }
+      if (req.method === 'POST' && req.url === '/search') {
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          let data = {};
+          try { data = JSON.parse(body); } catch {}
+          if (data.token !== token || !String(data.query || '').trim()) { res.statusCode = 403; return res.end(); }
+          server.close();
+          resolve({ query: String(data.query), show: url => res.end(JSON.stringify({ url })) }); // answered once the results page is up
+        });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/wallet') { // save your cards & offers
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          let data = {};
+          try { data = JSON.parse(body); } catch {}
+          if (data.token !== token) { res.statusCode = 403; return res.end(); }
+          const w = { ...cleanWallet(data.wallet), used: loadWallet().used }; // used offers are marked on the results page
+          saveWallet(w);
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(w));
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    }).listen(UI_PORT, '127.0.0.1', () => openInChrome(`http://127.0.0.1:${UI_PORT}/`));
+    setTimeout(() => { server.close(); resolve(null); }, 20 * 60 * 1000).unref(); // give up after 20 idle minutes
+  });
+  if (job) await search(job.query, job.show);
+}
+
+const args = process.argv.slice(2);
+if (args[0] === '--setup') await setup();
+else if (args[0] === '--render') renderFromJson(args[1]);
+else if (args[0] === '--ui') await ui();
+else if (args.length) await search(args.join(' '));
+else console.log('Usage:\n  node qc-search.mjs --setup\n  node qc-search.mjs "amul butter 500g"\n  node qc-search.mjs "amul butter 500g, haldi 200 gm, eggs"');
