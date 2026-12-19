@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "QC Price Search - Instamart reader",
+  "version": "2.6",
+  "description": "When the QC Price Search tool on this PC asks for it, reads the Instamart search results it opened, and fills, reads or empties the Instamart cart to compare totals. It never checks out or pays.",
+  "host_permissions": ["http://127.0.0.1:9334/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["https://www.swiggy.com/instamart/search*", "https://www.swiggy.com/instamart/cart*"],
+    "js": ["extractor.js", "content.js"],
+    "run_at": "document_idle"
+  }, {
+    "matches": ["http://127.0.0.1:9336/*"],
+    "js": ["page.js"],
+    "run_at": "document_start"
+  }]
+}
