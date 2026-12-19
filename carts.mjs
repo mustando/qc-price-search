@@ -92,6 +92,12 @@ const markFlipkartMinus = page => page.evaluate(() => {
   }
 });
 
+// "Remove this item?" pop-ups
+async function confirmRemoval(page) {
+  const yes = page.locator('[role=dialog] button, [class*=odal] button').filter({ hasText: /^(yes|remove|yes, remove|remove all|confirm)$/i }).locator('visible=true').first();
+  if (await yes.count()) { await safeClick(yes).catch(() => {}); await page.waitForTimeout(1200); }
+}
+
 // Takes everything out of the cart. Returns true when it is empty: opened again from scratch, it shows nothing to take
 // out. If something is left (a click can miss while the PC is busy, or the app lags behind), it goes again.
 export async function emptyCart(page, app) {
@@ -106,9 +112,7 @@ export async function emptyCart(page, app) {
       // a cart that redraws itself can take the button away mid-click: look again
       try { await safeClick(minus, 3000); misses = 0; } catch { misses++; }
       await page.waitForTimeout(1200);
-      // "Remove this item?" pop-ups
-      const yes = page.locator('[role=dialog] button, [class*=odal] button').filter({ hasText: /^(yes|remove|yes, remove|remove all|confirm)$/i }).locator('visible=true').first();
-      if (await yes.count()) { await safeClick(yes).catch(() => {}); await page.waitForTimeout(1200); }
+      await confirmRemoval(page);
     }
   }
   return false;
@@ -191,17 +195,17 @@ async function bigbasketOffers(page) {
 }
 
 // Sets how many of each item the open cart holds: presses + or − until its counter says so. That also takes out an extra
-// one if an app counted an Add twice. Returns what went wrong, or ''.
+// one if an app counted an Add twice. A count of 0 takes the item out. Returns what went wrong, or ''.
 async function setCounts(page, app, items) {
   const rows = async () => {
     if (app === 'Flipkart Minutes') await markFlipkartMinus(page);
     return page.evaluate(`${EXTRACTOR}\ncartRowsInPage(${JSON.stringify({ minus: CARTS[app].row || CARTS[app].minus, items })})`);
   };
   const look = i => rows().then(r => r[i], () => null);
-  const short = (row, it) => (row && row.qty < (it.count || 1) ? `only ${row.qty} of ${it.count} ${it.name} could be added` : '');
+  const short = (row, it) => (row && row.qty < (it.count ?? 1) ? `only ${row.qty} of ${it.count} ${it.name} could be added` : '');
   let pressed = false;
   for (const [i, it] of items.entries()) {
-    const want = it.count || 1;
+    const want = it.count ?? 1;
     let row = await look(i);
     // a cart can take a while to draw its rows (Blinkit's pop-up): wait, and open it again once
     for (const t = Date.now(); !row && Date.now() - t < 12000; row = await look(i)) await page.waitForTimeout(500);
@@ -212,11 +216,16 @@ async function setCounts(page, app, items) {
       await safeClick(page.locator(before < want ? `[data-qc-more="${i}"]` : `[data-qc-less="${i}"]`).first(), 3000).catch(() => {});
       for (const t = Date.now(); Date.now() - t < 4000;) { // until the counter moves
         await page.waitForTimeout(400);
-        const now = await look(i);
+        if (!want) await confirmRemoval(page);
+        let now = await look(i);
+        if (!want) { // gone once it stays away for 3 seconds: JioMart's cart is blank for a moment after each change
+          for (let k = 0; k < 6 && !now; k++) { await page.waitForTimeout(500); now = await look(i); }
+          if (!now) { row = null; break; }
+        }
         if (now) row = now;
         if (row.qty !== before) break;
       }
-      missed = row.qty === before ? missed + 1 : 0;
+      missed = row?.qty === before ? missed + 1 : 0;
     }
     if (short(row, it)) return short(row, it);
     if (!row && want > 1) return `could not set ${want} of ${it.name} in the cart`;
@@ -229,10 +238,10 @@ async function setCounts(page, app, items) {
 }
 
 // The bill, and the coupons and card offers the cart lists.
-async function readCart(page, app, items) {
+async function readCart(page, app, items, gone = []) {
   const c = CARTS[app];
   await openCart(page, app);
-  const wrong = await setCounts(page, app, items);
+  const wrong = await setCounts(page, app, [...items, ...gone.map(it => ({ ...it, count: 0 }))]);
   if (wrong) return { error: wrong };
   if (c.checkout) { await safeClick(page.getByText(c.checkout, { exact: true }).last()); await page.waitForTimeout(4000); }
   if (app === 'Blinkit') { // the fee depends on the address: pick yours if it asks
@@ -284,13 +293,25 @@ async function addOne(page, p, it) {
   return status;
 }
 
-// The whole job for one app. `step(text)` reports progress.
-export async function cartFor(page, p, items, step) {
-  step('emptying the cart');
-  if (!await emptyCart(page, p.name)) return { error: 'could not empty the cart, so its total would be wrong' };
+// What to change in a cart that holds `had` so that it holds `items`: { added, gone }; quantities are set in the cart.
+// null = fill it from scratch: nothing known to be in it, or one product on the list twice, which can't be told apart.
+export function cartChange(had, items) {
+  const key = it => it.name + '|' + it.price, keys = l => new Set(l.map(key));
+  if (!had || keys(had).size < had.length || keys(items).size < items.length) return null;
+  return { added: items.filter(it => !keys(had).has(key(it))), gone: had.filter(it => !keys(items).has(key(it))) };
+}
+
+// The whole job for one app. `step(text)` reports progress. `had` = what the tool last put in this cart, if it is still
+// there: then only the difference is changed. The total check at the end shows if that went wrong.
+export async function cartFor(page, p, items, step, had = null) {
+  const { added, gone } = cartChange(had, items) || { added: items, gone: null };
+  if (!gone) {
+    step('emptying the cart');
+    if (!await emptyCart(page, p.name)) return { error: 'could not empty the cart, so its total would be wrong' };
+  }
   const missing = [];
-  for (const [i, it] of items.entries()) {
-    step(`adding ${i + 1} of ${items.length}`);
+  for (const [i, it] of added.entries()) {
+    step(`adding ${i + 1} of ${added.length}`);
     if (await addOne(page, p, it) === 'no Add button found') missing.push(it);
   }
   // No Add button can mean it is in the cart already: its card shows a counter instead (BigBasket). Then it counts as
@@ -300,8 +321,8 @@ export async function cartFor(page, p, items, step) {
     missing.splice(0, missing.length, ...missing.filter((it, i) => !rows[i]));
   }
   if (missing.length) return { error: `could not add ${missing.map(it => it.name).join(', ')}` };
-  step('reading delivery fee and offers');
-  const cart = await readCart(page, p.name, items);
+  step(gone?.length ? `taking out ${gone.length} and reading the fees` : 'reading delivery fee and offers');
+  const cart = await readCart(page, p.name, items, gone || []);
   if (cart.error) return cart;
   if (!cart.bill) return { error: 'the cart did not show a bill' };
   const expected = items.reduce((s, it) => s + it.price * (it.count || 1), 0);

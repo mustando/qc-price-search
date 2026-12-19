@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cartFor, cartUrl, emptyCart, showCart } from './carts.mjs';
+import { cartChange, cartFor, cartUrl, emptyCart, showCart } from './carts.mjs';
 import { awake, newTab, parseBill, parseOffers, readBanners } from './offers.mjs';
 import { ADDRESS, LOCATION } from './settings.mjs';
 
@@ -501,6 +501,9 @@ const CSS = `
   .tick{display:block;margin-top:4px;font-size:13px;font-weight:600;color:#1a7f37;cursor:pointer;white-space:nowrap} .tick input{width:16px;height:16px;vertical-align:-3px;cursor:pointer}
   .split{font-size:15px;background:#fff;border:1px solid #f0c330;border-radius:12px;padding:10px 14px;margin:12px 0} .split small{display:block;color:#666;font-size:12px;margin-top:4px}
   .chip.promo{border-color:#f0c330;background:#fffbe8;font-weight:600} .chip.on{border-color:#1a7f37;background:#e3f6e8;color:#1a7f37;font-weight:700}
+  .list div{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #0001} .list div span{flex:1;font-size:15px} .list div b{min-width:18px;text-align:center}
+  .list input{flex:1;font-size:15px;padding:8px 10px;border:1px solid #d6c27a;border-radius:8px;min-width:0} .list button{font:inherit;font-size:13px;padding:5px 10px;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer} .list button:disabled,.list input:disabled{opacity:.45;cursor:default}
+  .list button.go{background:#1a7f37;border-color:#1a7f37;color:#fff;font-weight:600} .list form{display:flex;gap:8px;margin-top:10px}
   .deal details{font-size:12px;color:#777;line-height:1.5} .deal img{max-width:560px;width:100%;border-radius:8px}
 `;
 
@@ -512,7 +515,7 @@ const renderReport = (query, results) => renderPage([{ query, results }]);
 
 // The results page for one item or a shopping list. The top rows and basket table are drawn in the browser
 // (CLIENT below) from DATA, so picking a different product in a dropdown re-ranks and re-totals instantly.
-// `cart` = { token } while the tool can check carts for this page; `live` = a finished cart check to show.
+// `cart` = { token, version } while the tool can check carts and change the list for this page; `live` = a finished cart check to show.
 function renderPage(items, cart = null, live = null) {
   const data = items.map(it => ({ ...rankItem(it.query, it.results), count: it.count || 1 }));
   const history = loadHistory();
@@ -522,11 +525,13 @@ function renderPage(items, cart = null, live = null) {
 <p class="help">Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p></section>`;
   const offersBox = `<section class="top offers"><h2>💰 What you'd actually pay</h2><div id="offers"></div></section>
 <section class="top deals"><h2>🎁 Offers for this cart</h2><div id="deals"></div></section>`;
+  const listBox = cart ? `<section class="top list"><h2>📝 Your list</h2><div id="list" style="display:block;border:0;padding:0"></div>
+<form id="addform"><input id="additem" placeholder="Add an item, e.g. haldi 200 gm (commas for several, x2 for two)" autocomplete="off"><button class="go">+ Add</button></form><p class="help" id="listmsg"></p></section>` : '';
   const body = multi
-    ? `<h1>Shopping list · ${items.length} items</h1>${stamp()}${offersBox}
+    ? `<h1>Shopping list · ${items.length} items</h1>${stamp()}${listBox}${offersBox}
 <section class="top"><h2>🧺 Basket: item prices on each app</h2><div id="basket"></div></section>
 ${items.map((it, i) => `<h1 class="item" id="item${i}">${i + 1}. “${esc(it.query)}”${times(it)}</h1>${topBox(i)}${appRows(it.results)}`).join('')}`
-    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
+    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
     `${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))};\n${PAY}\n${CLIENT}</script>`);
@@ -694,7 +699,7 @@ function offersTable() {
   const best = done.find(r => !r.short), running = LIVE && LIVE.running;
   const redo = running && (LIVE.settled || LIVE.read), busy = waiting.map(r => r.name).join(', ');
   // everything is read and tidied: flashes a few times, then stays. Not in a saved page, whose carts may have changed since.
-  const finished = any && CART && LIVE.settled && !running && !LIVE.gone;
+  const finished = any && CART && LIVE.settled && !running && !LIVE.gone && !searching;
   const ready = !finished ? '' : best && LIVE.keep === best.name && !LIVE.keepNote ? '<div class="ready">✅ Ready to order on ' + esc(best.name) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
   const invite = any || !CART || (LIVE && LIVE.gone) ? '' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
     + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one.</small></p>';
@@ -705,7 +710,7 @@ function offersTable() {
     + (best && best.differs && !running ? '<p class="help">⚠ ' + esc(best.name) + ' does not have every item exactly as you asked: ' + esc(best.differs) + '.</p>' : '')
     // an app that could beat the winner, or has the exact items the winner lacks, but whose cart could not be read
     + (running ? '' : est.filter(r => !r.differs && best && (best.differs || r.net < best.net)).map(r => '<p class="help">⚠ <b>' + esc(r.name) + '</b> has every item you asked for, at about ' + r2(r.net) + ', but the tool could not check its cart. Look there before you pay.</p>').join(''));
-  const row = r => '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (CART && !(LIVE && LIVE.gone) ? '<label class="tick"><input type="checkbox" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + '> Add to cart</label>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
+  const row = r => '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (CART && !(LIVE && LIVE.gone) ? '<label class="tick"><input type="checkbox" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '> Add to cart</label>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
     + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + (r.guess ? '<small>estimate</small>' : '') : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
         + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
     + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>').join('<br>') || '—')
@@ -833,6 +838,85 @@ function biggerBox(best, rows) {
     + '<small>' + (gains.length ? 'You would get: ' + gains.map(esc).join(' + ') + '. ' : '') + (h.extra ? 'For example one more “' + esc(h.extra.q) + '” (' + rs(h.extra.price) + '): about ' + r2(h.extra.net) + '. ' : '')
     + (h.r === best ? 'Add it in the cart yourself' : 'Your items are in the ' + esc(best.name) + ' cart, so you would have to add everything on ' + esc(h.r.name) + ' yourself') + ', and check the total before you pay.</small></div>';
 }
+// ---- Your list: change it here. Only new or reworded items are searched; the others keep their results and your picks.
+let searching = null, editing = -1, refill = 0;
+const listText = it => it.query + (it.count > 1 ? ' x' + it.count : '');
+const listMsg = text => { document.getElementById('listmsg').textContent = text; };
+function drawList() {
+  const box = document.getElementById('list');
+  if (!box) return;
+  const off = searching || (LIVE && LIVE.gone) ? ' disabled' : '';
+  box.innerHTML = DATA.map((it, i) => {
+    const b = (act, label, title, no) => '<button data-i="' + i + '" data-act="' + act + '" title="' + title + '"' + (no ? ' disabled' : off) + '>' + label + '</button>';
+    return i === editing ? '<div><input id="edititem" value="' + esc(it.query) + '" autocomplete="off"' + off + '>' + b('save', 'Search', 'Search this instead') + b('cancel', 'Cancel', 'Keep it as it was') + '</div>'
+      : '<div><span>' + esc(it.query) + '</span>' + b('less', '−', 'One less', it.count < 2) + '<b>' + it.count + '</b>' + b('more', '+', 'One more', it.count > 19)
+        + b('edit', '✎ Edit', 'Change this item') + b('remove', '✕ Remove', DATA.length < 2 ? 'The only item: edit it instead' : 'Take it off the list', DATA.length < 2) + '</div>';
+  }).join('');
+  for (const e of document.querySelectorAll('#addform input, #addform button')) e.disabled = !!off;
+}
+// Sends the whole list, as text. The page reloads once the tool has the results for it.
+function sendList(texts) {
+  searching = {};
+  listMsg('Updating your list…');
+  render();
+  followSearch(ask('/list', { list: texts.join(', ') }));
+}
+async function followSearch(reply) {
+  try {
+    let s = await reply;
+    while (s.searching) {
+      searching = s.searching;
+      listMsg('⏳ ' + (s.searching.waiting ? 'Waiting for the cart check to finish, then searching ' : 'Searching ') + s.searching.items.join(', ') + (s.searching.waiting ? '' : ': ' + s.searching.done + ' of ' + s.searching.total + ' app searches done') + '. The rest of your list stays as it is.');
+      await new Promise(r => setTimeout(r, 1500));
+      s = await ask('/state');
+    }
+    if (s.version !== CART.version) return location.reload();
+    listMsg(s.searchError || '');
+  } catch { listMsg('The tool has stopped (it waits 30 minutes after a search). Click the desktop icon to search again.'); }
+  searching = null; editing = -1;
+  render();
+}
+// A different quantity needs no search: the totals change at once, and the carts you ticked are filled again.
+async function setCount(it, n) {
+  it.count = n;
+  render();
+  try { CART.version = (await ask('/list', { list: DATA.map(listText).join(', ') })).version; } catch { listMsg('The tool has stopped, so only the totals on this page changed.'); return; }
+  clearTimeout(refill);
+  refill = setTimeout(refillCarts, 1200); // after your last press
+}
+// Fills the ticked carts that no longer hold what the list says.
+function refillCarts() {
+  for (const [name, items] of Object.entries((LIVE && LIVE.apps) || {})) if (cartOf(jobOf(name)) !== cartOf(items)) fillCart(name, jobOf(name));
+}
+function saveEdit() {
+  const it = DATA[editing], text = document.getElementById('edititem').value.trim();
+  if (!text || text === it.query) { editing = -1; return drawList(); }
+  sendList(DATA.map((x, i) => i !== editing ? listText(x) : /\s[x×]\s*\d{1,2}$/i.test(text) ? text : listText({ query: text, count: it.count })));
+}
+if (CART) {
+  document.getElementById('list').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const i = +b.dataset.i, it = DATA[i], act = b.dataset.act;
+    if (act === 'less' || act === 'more') setCount(it, it.count + (act === 'more' ? 1 : -1));
+    else if (act === 'remove') sendList(DATA.filter(x => x !== it).map(listText));
+    else if (act === 'save') saveEdit();
+    else { editing = act === 'edit' ? i : -1; drawList(); if (act === 'edit') document.getElementById('edititem').select(); }
+  });
+  document.getElementById('list').addEventListener('keydown', e => {
+    if (e.target.id !== 'edititem') return;
+    if (e.key === 'Enter') saveEdit();
+    else if (e.key === 'Escape') { editing = -1; drawList(); }
+  });
+  document.getElementById('addform').addEventListener('submit', e => {
+    e.preventDefault();
+    const key = t => t.toLowerCase().replace(/\s+[x×]\s*\d{1,2}$/, '').replace(/\s+/g, ' ');
+    const typed = document.getElementById('additem').value.split(/[,;]/).map(t => t.trim()).filter(Boolean);
+    const add = typed.filter(t => !DATA.some(it => key(it.query) === key(t)));
+    if (add.length) sendList(DATA.map(listText).concat(add));
+    else if (typed.length) listMsg('That is already on your list: press + for one more.');
+  });
+}
 let sent = 0, watching = false; // sent: so an answer from before your latest pick is never shown
 document.getElementById('offers').addEventListener('change', e => {
   const name = e.target.dataset.app;
@@ -868,6 +952,7 @@ function render() {
   DATA.forEach((it, i) => { document.getElementById('top' + i).innerHTML = topRow(it, i); });
   const b = document.getElementById('basket');
   if (b) b.innerHTML = basket();
+  drawList();
   renderPay();
 }
 // Only what the cart checks change, so an open product dropdown is left alone while a check runs.
@@ -880,8 +965,11 @@ function renderPay() {
 render();
 const resume = s => { LIVE = s; render(); };
 if (LIVE_DONE) resume(LIVE_DONE);
-// a reload picks up the carts already ticked
-else if (CART) ask('/state').then(s => { if (s.apps) { resume(s); watch(); } }, () => {});
+// a reload picks up the carts already ticked, and fills them again if the list has changed
+else if (CART) ask('/state').then(s => {
+  if (s.searching) { searching = s.searching; render(); followSearch(s); } // reloaded in the middle of a search: its cart work comes after it
+  if (s.apps) { resume(s); watch(); if (!s.searching) refillCarts(); }
+}, () => {});
 `;
 
 async function setup() {
@@ -897,27 +985,59 @@ async function setup() {
   writeFileSync(SETUP_MARKER, new Date().toISOString());
 }
 
-// Searches one item, or several separated by commas ("amul milk 1 l, haldi 200 g, eggs"), one after another.
+// Several items are separated by commas. Each item once, even if typed twice (otherwise it is searched and totalled twice).
+const itemKey = query => query.toLowerCase().replace(/\s+/g, ' ');
+const parseList = input => [...new Map(input.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).map(parseItem)
+  .map(it => [itemKey(it.query), it])).values()];
+
+// Searches one item, or several ("amul milk 1 l, haldi 200 g, eggs"), and then stays to fill carts and change the list.
 async function search(input, showResults = openInChrome) {
-  // Each item once, even if typed twice (otherwise it is searched and totalled twice).
-  const list = [...new Map(input.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).map(parseItem)
-    .map(it => [it.query.toLowerCase().replace(/\s+/g, ' '), it])).values()];
+  const list = parseList(input);
   const items = list.map(it => it.query);
-  const name = list.map(it => it.query + (it.count > 1 ? ` x${it.count}` : '')).join(', ');
+  const nameOf = all => all.map(it => it.query + (it.count > 1 ? ` x${it.count}` : '')).join(', ');
   // Open the results page first (it shows "Searching..." and reloads itself until the report is
   // written), so the Instamart tab opened next lands beside it in the same Chrome window.
   const token = randomBytes(16).toString('hex');
   const server = await resultsServer(token);
   const done = items.map(() => 0); // apps finished, per item
-  const all = list.map(it => ({ ...it, results: [] }));
-  // once the results are out, an app that answers late must not put the "Searching…" page back over them
-  let over = false;
-  const progress = () => { if (!over) server.show(progressPage(items, all, done)); };
+  let all = list.map(it => ({ ...it, results: [] }));
+  const progress = () => server.show(progressPage(items, all, done));
   mkdirSync(RESULTS_DIR, { recursive: true });
   progress();
   showResults(server.url);
+  await searchItems(all, i => { done[i]++; progress(); });
+  const save = () => { saveJson(nameOf(all), all); writeReport(nameOf(all), renderPage(all), false); }; // the copy to keep; the cart totals are added once checked
+  const show = () => server.show(renderPage(all, { token, version: server.state.version }));
+  save();
+  show(); // the open tab picks this up on its next reload
+  console.log('\nDone. Tick an app on the results page to fill its cart, or change your list there. This window waits up to 30 minutes for that; leave it open.');
+  // The list was changed on the results page: search the items that are new, keep the results of the others.
+  server.onList(input => {
+    const { state } = server, old = new Map(all.map(it => [itemKey(it.query), it]));
+    const next = parseList(input).slice(0, 40).map(it => (old.has(itemKey(it.query)) ? { ...old.get(itemKey(it.query)), count: it.count } : { ...it, results: [] }));
+    const fresh = next.filter(it => !it.results.length);
+    if (!next.length) return;
+    const changed = fresh.length > 0 || next.length !== all.length; // not just a quantity
+    const apply = () => { all = next; state.version++; if (changed) save(); show(); };
+    if (!fresh.length) return apply();
+    state.searchError = '';
+    state.searching = { items: fresh.map(it => it.query), done: 0, total: fresh.length * PLATFORMS.length, waiting: state.running };
+    (async () => {
+      while (state.running) await new Promise(r => setTimeout(r, 500)); // the cart check uses the same tabs
+      state.searching.waiting = false;
+      await searchItems(fresh, () => { state.searching.done++; });
+      apply();
+    })().catch(e => { state.searchError = 'The search stopped: ' + e.message.split('\n')[0]; console.log(state.searchError); })
+      .finally(() => { state.searching = null; server.resume(); });
+  });
+  await server.finished(live => writeReport(nameOf(all), renderPage(all, null, live), false));
+}
+
+// Searches these items on every app and puts the results in each item. `tick(i)`: an app has finished item i.
+async function searchItems(all, tick) {
   const bridge = startBridge();
-  console.log(`Searching ${items.length} item${items.length > 1 ? 's' : ''} on ${PLATFORMS.length} apps...`);
+  let over = false; // an app that answers after the results are out is ignored
+  console.log(`Searching ${all.length} item${all.length > 1 ? 's' : ''} on ${PLATFORMS.length} apps...`);
   // Every app goes through the list at its own pace, in one tab, so a slow app doesn't hold up the others.
   const tool = launch();
   tool.catch(() => {}); // reported below, by the first app that needs it
@@ -926,28 +1046,26 @@ async function search(input, showResults = openInChrome) {
   const lanes = PLATFORMS.map(async (p, k) => {
     const page = p.viaExtension ? await new Promise(r => setTimeout(r, 1500)) // the results page's window opens first
       : await tabFor((await tool).context, p);
-    for (const [i, query] of items.entries()) {
+    for (const [i, { query }] of all.entries()) {
+      if (over) return;
       if (p.viaExtension) bridge.expect(query);
-      all[i].results[k] = p.viaExtension ? await searchViaExtension(bridge, p, query) : await searchPlatform(page, p, query);
-      done[i]++;
-      progress();
+      const r = p.viaExtension ? await searchViaExtension(bridge, p, query) : await searchPlatform(page, p, query);
+      if (over) return;
+      all[i].results[k] = r;
+      tick(i);
     }
     if (--left === 1) setTimeout(late, 20000); // only one app still searching: it gets 20 more seconds
   });
-  await Promise.race([Promise.all(lanes), tooLate]);
-  over = true;
-  Promise.all(lanes).catch(() => {}); // a late app may still fail once the page is out
-  for (const a of all) PLATFORMS.forEach((p, k) => {
-    a.results[k] ??= { ...p, url: p.search(encodeURIComponent(a.query)), products: [], error: 'Took too long, so it was left out. Search again to include it.', screenshot: null };
-  });
-  await (await tool).browser.close(); // detach only: the cart check goes on in the same window and tabs
-  bridge.close();
-  for (const a of all) a.results = [...a.results];
-  saveJson(name, all);
-  writeReport(name, renderPage(all), false); // the copy to keep; the cart totals are added once checked
-  server.show(renderPage(all, { token })); // the open tab picks this up on its next reload
-  console.log('\nDone. Tick an app on the results page to fill its cart. This window waits up to 30 minutes for that; leave it open.');
-  await server.finished(live => writeReport(name, renderPage(all, null, live), false));
+  try {
+    await Promise.race([Promise.all(lanes), tooLate]);
+    for (const a of all) a.results = PLATFORMS.map((p, k) => a.results[k]
+      ?? { ...p, url: p.search(encodeURIComponent(a.query)), products: [], error: 'Took too long, so it was left out. Search again to include it.', screenshot: null });
+  } finally {
+    over = true;
+    Promise.all(lanes).catch(() => {}); // a late app may still fail once the results are out
+    await tool.then(t => t.browser.close()).catch(() => {}); // detach only: the cart check goes on in the same window and tabs
+    bridge.close();
+  }
 }
 
 // Receives Instamart products from the Chrome extension. Listens on 127.0.0.1 only (this PC), during a search.
@@ -1070,7 +1188,7 @@ function saveJson(name, all) {
 
 // Instamart's cart is handled in your own Chrome by the extension: empty it, add each item, read the bill and coupons.
 const INSTAMART_CART = 'https://www.swiggy.com/instamart/cart';
-async function instamartCart(items, step) {
+async function instamartCart(items, step, had = null) {
   const p = PLATFORMS.find(x => x.name === 'Instamart');
   const bridge = startBridge();
   const visit = async (url, query, add, cart, seconds, want) => {
@@ -1079,19 +1197,22 @@ async function instamartCart(items, step) {
     return Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]);
   };
   try {
-    step('emptying the cart');
-    const empty = await visit(INSTAMART_CART, '', null, 'empty', 60);
-    if (!empty) return { error: 'the Instamart extension did not answer: open chrome://extensions and press Reload on "QC Price Search"' };
-    if (!empty.emptied) return { error: 'could not empty the cart, so its total would be wrong' };
+    const { added, gone } = (items && cartChange(had, items)) || { added: items, gone: null };
+    if (!gone) {
+      step('emptying the cart');
+      const empty = await visit(INSTAMART_CART, '', null, 'empty', 60);
+      if (!empty) return { error: 'the Instamart extension did not answer: open chrome://extensions and press Reload on "QC Price Search"' };
+      if (!empty.emptied) return { error: 'could not empty the cart, so its total would be wrong' };
+    }
     if (!items) return {}; // only emptying
-    for (const [i, it] of items.entries()) {
-      step(`adding ${i + 1} of ${items.length}`);
+    for (const [i, it] of added.entries()) {
+      step(`adding ${i + 1} of ${added.length}`);
       const reply = await visit(p.search(encodeURIComponent(it.query)), it.query, { name: it.name, price: it.price }, null, 60);
       if (!reply?.added || /^no Add/.test(reply.added)) return { error: `could not add ${it.name}` };
     }
     step('reading delivery fee and offers');
-    const want = items.map(it => ({ name: it.name, price: it.price, count: it.count || 1 }));
-    const read = await visit(INSTAMART_CART, '', null, 'read', 60 + 2 * want.reduce((s, it) => s + it.count, 0), want);
+    const want = [...items.map(it => ({ name: it.name, price: it.price, count: it.count || 1 })), ...(gone || []).map(it => ({ name: it.name, price: it.price, count: 0 }))];
+    const read = await visit(INSTAMART_CART, '', null, 'read', 60 + 2 * want.reduce((s, it) => s + it.count, 0) + 5 * (gone || []).length, want);
     if (read && !read.counted && want.some(it => it.count > 1)) return { error: 'the Instamart extension is an older version: open chrome://extensions and press Reload on "QC Price Search"' };
     if (read?.limit) return { error: read.limit };
     const bill = parseBill(read?.cart || '');
@@ -1119,16 +1240,19 @@ function cheapestApp({ apps, results, promos }) {
 // Puts the list in the carts of the apps you ticked (`work.todo`), works out which of them is cheapest after fees, offers
 // and cards, and leaves the items only in that app's cart. An app ticked meanwhile starts at once, next to the others; one
 // already read keeps its total. `state` is what the results page shows meanwhile; `work.filled` is the apps whose carts
-// may hold items.
+// may hold items, `work.holds` what is in the ones that were filled without a problem: a changed list changes only that.
 async function compareCarts(state, work) {
   const { browser, context } = await launch();
   const step = name => text => { state.step[name] = text; };
   const pages = {};
   const pageFor = async n => (pages[n] ??= await tabFor(context, PLATFORMS.find(p => p.name === n)));
   const fill = async (n, items, step) => {
+    const had = work.holds[n];
+    delete work.holds[n]; // not known until this is done
     work.filled.add(n);
-    if (n === 'Instamart') return instamartCart(items, step);
-    return cartFor(await pageFor(n), PLATFORMS.find(p => p.name === n), items, step);
+    const r = n === 'Instamart' ? await instamartCart(items, step, had) : await cartFor(await pageFor(n), PLATFORMS.find(p => p.name === n), items, step, had);
+    if (r.bill && !r.error) work.holds[n] = items;
+    return r;
   };
   for (const n of work.todo) if (n !== 'Instamart') await pageFor(n);
   // the search tabs of apps you didn't tick are done
@@ -1176,6 +1300,7 @@ async function compareCarts(state, work) {
       if (r.error) notes.push(`Could not put your items back in ${keep}'s cart: add them there yourself.`);
     }
     await Promise.all([...work.filled].filter(n => n !== keep).map(async n => {
+      delete work.holds[n];
       const emptied = n === 'Instamart'
         ? /extension did not answer/.test(results[n]?.error || '') || !(await instamartCart(null, () => {}).catch(() => ({ error: 'x' }))).error
         : await pageFor(n).then(p => emptyCart(p, n)).catch(() => false);
@@ -1196,16 +1321,16 @@ async function compareCarts(state, work) {
 }
 
 // Serves the results page, and does its cart work until 30 minutes after the last one: /compare fills the carts of the apps it
-// is sent (the ones you ticked; no items = unticked), /state reports on it. Local only (127.0.0.1), and only for the page that carries this search's token. The page comes from
+// sent (the ones you ticked; no items = unticked), /list changes the shopping list, /state reports on both. Local only (127.0.0.1), and only for the page that carries this search's token. The page comes from
 // here and not from its file because Chrome stops pages opened from files from talking to programs on this PC.
 const CART_PORT = 9336;
 async function resultsServer(token) {
   const url = `http://127.0.0.1:${CART_PORT}/`;
-  let html = '', onDone = () => {};
-  const state = { running: false, apps: null, step: {}, results: {}, promos: {} }, work = { todo: new Set(), filled: new Set() };
+  let html = '', onDone = () => {}, changeList = null, restart = () => {};
+  const state = { running: false, searching: null, version: 1, apps: null, step: {}, results: {}, promos: {} }, work = { todo: new Set(), filled: new Set(), holds: {} };
   const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count]));
   const check = () => {
-    if (!state.running) {
+    if (!state.running && !state.searching) { // a search of new items uses the same tabs: resume() goes on after it
       state.running = true;
       console.log(`\nChecking carts: ${[...work.todo].join(', ') || 'no new ones'}...`);
       compareCarts(state, work).catch(e => { work.todo.clear(); work.again = false; state.moving = null; state.keepNote = 'The cart check stopped: ' + e.message.split('\n')[0]; console.log(state.keepNote); })
@@ -1217,8 +1342,8 @@ async function resultsServer(token) {
     res.setHeader('Cache-Control', 'no-store');
     if (req.headers.host !== `127.0.0.1:${CART_PORT}`) { res.statusCode = 403; return res.end(); }
     if (req.method === 'GET' && req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(html); }
-    if (req.method === 'POST' && req.url === '/quit') { if (state.running) res.statusCode = 409; else server.close(); return res.end(); }
-    if (req.method !== 'POST' || !['/compare', '/state', '/used'].includes(req.url)) { res.statusCode = 404; return res.end(); }
+    if (req.method === 'POST' && req.url === '/quit') { if (state.running || state.searching) res.statusCode = 409; else server.close(); return res.end(); }
+    if (req.method !== 'POST' || !['/compare', '/state', '/used', '/list'].includes(req.url)) { res.statusCode = 404; return res.end(); }
     let body = '';
     req.on('data', c => { body += c; });
     req.on('end', () => {
@@ -1237,6 +1362,11 @@ async function resultsServer(token) {
           if (items.length) work.todo.add(n); else { work.todo.delete(n); if (state.running) work.again = true; }
         }
         check();
+      }
+      if (req.url === '/list') {
+        if (!changeList || state.searching || typeof job.list !== 'string') { res.statusCode = 409; return res.end(); }
+        changeList(job.list.slice(0, 4000));
+        restart();
       }
       if (req.url === '/used' && typeof job.key === 'string' && job.key.length < 200) { // you marked an offer as used, or undid it
         const wallet = loadWallet(), used = { ...wallet.used };
@@ -1258,10 +1388,11 @@ async function resultsServer(token) {
     if (!i) console.log('Waiting for the previous search to finish its cart check...');
     await new Promise(r => setTimeout(r, 2000));
   }
-  return { url, show: h => { html = h; }, finished: save => {
+  return { url, state, show: h => { html = h; }, onList: f => { changeList = f; }, resume: () => { restart(); if (work.todo.size || work.again) check(); }, finished: save => {
     let timer;
-    const wait = () => { clearTimeout(timer); timer = setTimeout(() => (state.running ? wait() : server.close()), 30 * 60 * 1000); timer.unref(); };
+    const wait = () => { clearTimeout(timer); timer = setTimeout(() => (state.running || state.searching ? wait() : server.close()), 30 * 60 * 1000); timer.unref(); };
     onDone = live => { save(live); wait(); };
+    restart = wait;
     wait();
     return closed;
   } };

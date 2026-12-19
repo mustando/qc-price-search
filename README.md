@@ -24,6 +24,8 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 
 - Type one item, or several separated by commas. `x3` after an item means three of it.
 - The results page shows every app's price, cheapest first. Wrong product? Pick the right one in the dropdown under it.
+- Change the list at the top of the results page: add, edit or remove items, or press − and + for how many. Only new or
+  edited items are searched; in a cart you ticked, only the items you added, removed or changed are touched.
 - Tick **Add to cart** on the apps you want. The tool **empties that app's cart first**, adds your items and reads the real
   delivery fees and offers. Tick several and your items stay only in the cheapest one.
 - It never places an order or pays. You check the cart and pay in the app yourself.
