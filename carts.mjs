@@ -2,7 +2,7 @@
 // safeClick, which refuses any button that places an order or pays.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseBill, parseOffers } from './offers.mjs';
+import { cartCashback, parseBill, parseOffers } from './offers.mjs';
 import { ADDRESS } from './settings.mjs';
 
 const EXTRACTOR = readFileSync(join(import.meta.dirname, 'chrome-extension', 'extractor.js'), 'utf8');
@@ -276,6 +276,11 @@ async function readCart(page, app, items, gone = []) {
   if (payment) pages = [await payment(page).catch(() => '')];
   const seen = [];
   const offers = [...new Map(pages.flatMap(t => parseOffers(t, app, 'cart', bill.items, seen)).map(o => [o.text + o.min, o])).values()];
+  const back = cartCashback(text, app, bill.items);
+  if (back) { // counted, so not also among the offers you can't use
+    offers.push(back);
+    seen.splice(0, seen.length, ...seen.filter(l => !/^(you also get )?₹\s*[\d,]+ cashback!?$/i.test(l)));
+  }
   if (/^cashback unlocked/im.test(text)) seen.unshift('Cashback unlocked (the cart page does not say how much, so it is not counted)'); // JioMart
   return { bill, offers, seen: [...new Set(seen)], stack: pages.some(t => /coupons and payment offers together/i.test(t)) };
 }

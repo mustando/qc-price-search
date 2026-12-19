@@ -729,7 +729,8 @@ function dealsBox() {
   const w = walletNow(), rows = payRows();
   const groups = appNames.map(name => {
     const r = rows.find(x => x.name === name) || {}, items = r.items ?? r.sum;
-    const list = w.offers.filter(o => (o.app === name || o.app === 'Any') && w.cards.concat([null]).some(c => fits(c, o))).sort((a, b) => !!b.promo - !!a.promo || a.min - b.min);
+    const list = w.offers.filter(o => (o.app === name || o.app === 'Any') && w.cards.concat([null]).some(c => fits(c, o))).sort((a, b) => !!b.promo - !!a.promo || a.min - b.min)
+      .filter((o, i, all) => !o.promo || all.findIndex(x => x.promo && offerText(x) === offerText(o)) === i); // in the cart and on the home page: once
     const live = LIVE && LIVE.results[name], texts = new Set(list.map(o => o.text));
     const others = ((live && live.seen) || []).concat(LIVE ? (LIVE.promos[name] || []).map(o => o.text) : []).filter((t, i, all) => !texts.has(t) && all.indexOf(t) === i);
     if (!list.length && (!live || (!live.bill && !others.length))) return '';

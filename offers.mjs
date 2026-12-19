@@ -124,6 +124,14 @@ export function parseOffers(text, app, from, cartItems = 0, seen = []) {
   return [...new Map(out.map(o => [[o.bank, o.cardType, o.kind, o.value, o.min].join(), o])).values()];
 }
 
+// The cashback Amazon's cart says this order gets: "You also get ₹50 cashback!", with "on orders above ₹499" further down.
+export function cartCashback(text, app, items) {
+  const flat = linesOf(text).join(' ').replace(/,/g, ''), got = flat.match(/you also get ₹\s*(\d+) cashback/i);
+  if (!got) return null;
+  const above = flat.match(/cashback on orders above ₹\s*(\d+)/i), min = above ? +above[1] : items;
+  return { app, bank: '', cardType: '', kind: 'flat', value: +got[1], min, max: 0, promo: true, from: 'cart', text: `₹${got[1]} cashback above ₹${min}` };
+}
+
 // ---------- Banner pictures ("₹50 cashback above ₹499") ----------
 const CACHE = resolve(import.meta.dirname, 'banner-cache.json'); // a picture never changes, so each is read once
 const loadCache = () => { try { return JSON.parse(readFileSync(CACHE, 'utf8')); } catch { return {}; } };
