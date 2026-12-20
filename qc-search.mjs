@@ -163,6 +163,14 @@ async function launch() {
 // Opens in your normal Chrome, always in the "Default" profile (where the Instamart extension is),
 // as a new tab in that profile's open window.
 const openInChrome = target => spawn(CHROME, ['--profile-directory=Default', target], { detached: true, stdio: 'ignore' }).unref();
+// Is this a page of an app you are signed in to in the tool's Chrome? Instamart's sign-in is in your everyday Chrome.
+const signedInHere = url => { try { return PLATFORMS.some(p => !p.viaExtension && new URL(p.home).origin === new URL(url).origin); } catch { return false; } };
+// Opens such a page as a new tab in the tool's Chrome, and brings that window forward.
+async function openSignedIn(url) {
+  const { browser } = await launch(); // starts it if you closed it
+  await browser.close(); // detach only
+  spawn(CHROME, [`--user-data-dir=${SHORT_PROFILE}`, url], { detached: true, stdio: 'ignore' }).unref();
+}
 
 // The product reader is shared with the Chrome extension (which reads Instamart in your own Chrome).
 const EXTRACTOR = readFileSync(join(import.meta.dirname, 'chrome-extension', 'extractor.js'), 'utf8');
@@ -941,6 +949,14 @@ if (CART) {
     else if (typed.length) listMsg('That is already on your list: press + for one more.');
   });
 }
+// This page is in your everyday Chrome, but you are signed in to the apps in the tool's own Chrome: open their pages there.
+// Instamart's stay here. If the tool has stopped, a link opens here as usual.
+document.addEventListener('click', e => {
+  const a = e.target.closest('a[target=_blank]');
+  if (!a || !CART || (LIVE && LIVE.gone) || /(^|\.)swiggy\.com$/.test(a.hostname)) return;
+  e.preventDefault();
+  ask('/open', { url: a.href }).catch(() => window.open(a.href));
+});
 let sent = 0, watching = false; // sent: so an answer from before your latest pick is never shown
 document.getElementById('offers').addEventListener('change', e => {
   const name = e.target.dataset.app;
@@ -1394,13 +1410,17 @@ async function resultsServer(token) {
     if (req.headers.host !== `127.0.0.1:${CART_PORT}`) { res.statusCode = 403; return res.end(); }
     if (req.method === 'GET' && req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(html); }
     if (req.method === 'POST' && req.url === '/quit') { if (state.running || state.searching) res.statusCode = 409; else server.close(); return res.end(); }
-    if (req.method !== 'POST' || !['/compare', '/state', '/used', '/list'].includes(req.url)) { res.statusCode = 404; return res.end(); }
+    if (req.method !== 'POST' || !['/compare', '/state', '/used', '/list', '/open'].includes(req.url)) { res.statusCode = 404; return res.end(); }
     let body = '';
     req.on('data', c => { body += c; });
     req.on('end', () => {
       let job = {};
       try { job = JSON.parse(body); } catch {}
       if (job.token !== token) { res.statusCode = 403; return res.end(); }
+      if (req.url === '/open') { // you clicked a product: show it where you are signed in
+        if (!signedInHere(job.url)) { res.statusCode = 400; return res.end(); }
+        return void openSignedIn(job.url).catch(e => { console.log('Could not open the link: ' + e.message.split('\n')[0]); res.statusCode = 500; }).finally(() => res.end('{}'));
+      }
       if (req.url === '/compare') {
         state.apps ??= {};
         for (const [n, items] of Object.entries(job.apps || {})) {
