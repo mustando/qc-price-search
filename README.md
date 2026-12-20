@@ -22,6 +22,7 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 
 ## Use
 
+- The bar at the top of every page says whether the tool is ready for you or still working, and how far it is.
 - Type one item, or several separated by commas. `x3` after an item means three of it.
 - The results page shows every app's price, cheapest first. Wrong product? Pick the right one in the dropdown under it.
 - Change the list at the top of the results page: add, edit or remove items, or press − and + for how many. Only new or

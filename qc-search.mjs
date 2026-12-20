@@ -455,7 +455,26 @@ function rankItem(query, results) {
   };
 }
 
-const CSS = `
+// The bar at the top of every page: is the tool ready for you, and if not, how far is it? `busy` = wait, `ready` = your turn,
+// `check` = finished, but read the notes first, `stopped` = start the tool again. setBar runs in the pages.
+const BAR_CSS = `
+  #bar{position:sticky;top:0;z-index:20;background:#fff;box-shadow:0 2px 8px #0002;padding:10px 24px 12px;font-size:15px}
+  #bar div{display:flex;align-items:center;gap:10px} #bar span{flex:1} #bar b{color:#fff;border-radius:12px;padding:2px 12px;white-space:nowrap} #bar em{font-style:normal;color:#666}
+  #bar i{display:block;height:8px;border-radius:4px;background:#e8e8ec;margin-top:8px;overflow:hidden} #bar u{display:block;height:100%;border-radius:4px;transition:width .5s}
+  #bar b,#bar u{background:#d98e04} #bar.is-ready b,#bar.is-ready u{background:#1a7f37} #bar.is-check b,#bar.is-check u{background:#a8741a} #bar.is-stopped b,#bar.is-stopped u{background:#b3261e}
+`;
+const BAR_LABELS = { busy: '⏳ Not ready yet', ready: '✅ Ready', check: '⚠ Check first', stopped: '⛔ Stopped' };
+const barHtml = (kind, pct, text) => `<div id="bar" class="is-${kind}" role="status"><div><b>${BAR_LABELS[kind]}</b><span>${esc(text)}</span><em>${Math.round(pct)}%</em></div><i><u style="width:${pct}%"></u></i></div>`;
+const BAR_JS = `function setBar(kind, pct, text) {
+  const bar = document.getElementById('bar');
+  bar.className = 'is-' + kind;
+  bar.querySelector('b').textContent = ${JSON.stringify(BAR_LABELS)}[kind];
+  bar.querySelector('span').textContent = text;
+  bar.querySelector('em').textContent = Math.round(pct) + '%';
+  bar.querySelector('u').style.width = pct + '%';
+}`;
+
+const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f5f5f7;color:#1d1d1f}
   h1{margin:0 0 4px} .sub{color:#666;margin-bottom:24px}
   h2{font-size:18px;margin:28px 0 10px;display:flex;align-items:center;gap:8px}
@@ -534,7 +553,7 @@ ${items.map((it, i) => `<h1 class="item" id="item${i}">${i + 1}. “${esc(it.que
     : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
-    `${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))};\n${PAY}\n${CLIENT}</script>`);
+    `${cart ? barHtml('busy', 0, 'Opening the results…') : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
 }
 
 // Shown while searching: each app's pick and price as soon as that app answers.
@@ -547,7 +566,8 @@ function progressPage(items, all, done) {
     return `<td class="${ok && x.price === low ? 'low' : ok ? '' : 'na'}">${rs(x.price)}${ok ? '' : ' ⚠'}<small>${esc(x.name.slice(0, 40))}${x.qty ? ' · ' + esc(x.qty) : ''}</small></td>`;
   };
   const rows = items.map((q, i) => ({ q: q + times(all[i]), n: done[i], apps: rankItem(q, all[i].results.filter(Boolean)).apps }));
-  return page('Searching…', `<h1>Searching ${items.length > 1 ? `${items.length} items` : `“${esc(items[0])}”`} on ${PLATFORMS.length} apps…</h1>${stamp()}
+  const got = done.reduce((a, b) => a + b, 0), total = items.length * PLATFORMS.length;
+  return page('Searching…', `${barHtml('busy', Math.max(3, 100 * got / total), got < total ? `Searching: ${got} of ${total} app searches done. The results open here by themselves.` : 'Putting the results together.')}<h1>Searching ${items.length > 1 ? `${items.length} items` : `“${esc(items[0])}”`} on ${PLATFORMS.length} apps…</h1>${stamp()}
 <section class="top"><h2>⚡ Prices so far</h2><div class="wrap"><table class="basket early"><tr><th>Item</th>${PLATFORMS.map(p => `<th><span class="dot" style="background:${p.color}"></span>${esc(p.name)}</th>`).join('')}</tr>
 ${rows.map(r => `<tr><td>${esc(r.q)}<small>${r.n === PLATFORMS.length ? '✓ all apps' : `⏳ ${r.n} of ${PLATFORMS.length} apps`}</small></td>${PLATFORMS.map(p => cell(r, p)).join('')}</tr>`).join('')}</table></div>
 <p class="help">Prices for one of each item, without fees, and a pick can still change as more apps answer. Green = lowest so far, ⚠ = not an exact match. Nothing is added to any cart: you choose that on the results page. A small Instamart window opens in the corner for each item and closes by itself; just don't cover it.</p></section>`)
@@ -658,6 +678,7 @@ function basket() {
 // ---- Real cart totals: for each app you tick, the tool empties its cart, adds these products and reads the bill and
 // offers. With several ticked, the items stay only in the cheapest one's cart. LIVE is what it found (null until a tick).
 let LIVE = null;
+let readyOn = null; // once every cart is checked: the app to order on, or '' when there are notes to read first
 const appNames = [...new Set(DATA.flatMap(it => it.apps.map(a => a.name)))];
 const colorOf = name => DATA.flatMap(it => it.apps).find(a => a.name === name).color;
 const got = name => DATA.map(it => entry(it.apps.find(a => a.name === name) || {}));
@@ -700,6 +721,7 @@ function offersTable() {
   const redo = running && (LIVE.settled || LIVE.read), busy = waiting.map(r => r.name).join(', ');
   // everything is read and tidied: flashes a few times, then stays. Not in a saved page, whose carts may have changed since.
   const finished = any && CART && LIVE.settled && !running && !LIVE.gone && !searching;
+  readyOn = !finished ? null : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
   const ready = !finished ? '' : best && LIVE.keep === best.name && !LIVE.keepNote ? '<div class="ready">✅ Ready to order on ' + esc(best.name) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
   const invite = any || !CART || (LIVE && LIVE.gone) ? '' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
     + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one.</small></p>';
@@ -867,6 +889,7 @@ async function followSearch(reply) {
     let s = await reply;
     while (s.searching) {
       searching = s.searching;
+      drawBar();
       listMsg('⏳ ' + (s.searching.waiting ? 'Waiting for the cart check to finish, then searching ' : 'Searching ') + s.searching.items.join(', ') + (s.searching.waiting ? '' : ': ' + s.searching.done + ' of ' + s.searching.total + ' app searches done') + '. The rest of your list stays as it is.');
       await new Promise(r => setTimeout(r, 1500));
       s = await ask('/state');
@@ -949,6 +972,32 @@ async function watch() {
   }
   watching = false;
 }
+// How far one ticked app is, 0 to 1, from the step it reports.
+function stepShare(name) {
+  if (LIVE.results[name]) return 1;
+  const s = LIVE.step[name] || '', m = s.match(/^adding (\d+) of (\d+)/);
+  return m ? 0.2 + 0.5 * (m[1] - 1) / m[2] : /^emptying/.test(s) ? 0.1 : /^(reading|taking out)/.test(s) ? 0.75 : 0.03;
+}
+function drawBar() {
+  if (!CART) return; // a saved page: nothing is going on behind it
+  if (LIVE && LIVE.gone) return setBar('stopped', 0, 'The tool has stopped. Click the desktop icon to search again.');
+  if (searching) return setBar('busy', searching.total ? Math.max(3, 100 * searching.done / searching.total) : 3, searching.waiting ? 'Finishing the cart check, then searching your new items.' : searching.items ? 'Searching ' + searching.items.join(', ') + '.' : 'Updating your list.');
+  if (LIVE && LIVE.running) {
+    const apps = Object.keys(LIVE.apps || {}), left = apps.filter(n => !LIVE.results[n]);
+    return setBar('busy', left.length ? 95 * apps.reduce((t, n) => t + stepShare(n), 0) / apps.length : 97,
+      left.length ? 'Filling the cart on ' + left.join(', ') + '. Leave the other Chrome window alone.' : LIVE.moving ? 'Putting your items in ' + LIVE.moving + "'s cart, the cheapest." : 'Tidying up the carts.');
+  }
+  // you changed a quantity: the cart follows in a moment
+  if (readyOn !== null && Object.entries(LIVE.apps).some(([n, items]) => cartOf(jobOf(n)) !== cartOf(items))) return setBar('busy', 3, 'Updating the cart.');
+  if (readyOn) return setBar('ready', 100, 'Your items are in the cart on ' + readyOn + '. Check it and pay there.');
+  if (readyOn === '') return setBar('check', 100, 'The cart checks have finished. Read the notes below before you order.');
+  setBar('ready', 100, 'Prices are in. Tick “Add to cart” on the app you want, or change your list.');
+}
+// With nothing to do the tool stops after a while; a page left open must not go on saying it is ready.
+if (CART) setInterval(async () => {
+  if (searching || (LIVE && (LIVE.running || LIVE.gone))) return;
+  try { await ask('/state'); } catch { LIVE = LIVE || { step: {}, results: {}, promos: {} }; LIVE.gone = true; render(); }
+}, 15000);
 function render() {
   DATA.forEach((it, i) => { document.getElementById('top' + i).innerHTML = topRow(it, i); });
   const b = document.getElementById('basket');
@@ -962,6 +1011,7 @@ function renderPay() {
   const open = [...document.querySelectorAll('#deals details')].map(d => d.open);
   document.getElementById('deals').innerHTML = dealsBox();
   document.querySelectorAll('#deals details').forEach((d, i) => { d.open = !!open[i]; });
+  drawBar();
 }
 render();
 const resume = s => { LIVE = s; render(); };
@@ -1436,7 +1486,7 @@ function catalog() {
 const UI_PORT = 9335;
 async function ui() {
   const token = randomBytes(16).toString('hex');
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>${BAR_CSS}  #bar{margin:-48px -24px 32px}
   body{font-family:system-ui,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:48px 24px}
   .box{max-width:760px;margin:auto} h1{margin:0 0 6px} .sub{color:#666;margin-bottom:20px}
   .field{position:relative} input{width:100%;box-sizing:border-box;font-size:18px;padding:14px 16px;border:2px solid #f0c330;border-radius:12px;outline:none}
@@ -1454,7 +1504,7 @@ async function ui() {
   .wallet td{padding:3px 4px} .wallet td input,.wallet td select{width:100%;box-sizing:border-box;font-size:13px;padding:5px 6px;border:1px solid #ccc;border-radius:6px}
   .wallet .num{width:64px} .wallet .x{background:none;color:#b00;border:0;font-size:16px;cursor:pointer;padding:0 6px;margin:0}
   .wallet .small{font-size:13px;padding:6px 12px;margin:6px 8px 0 0;background:#555} .wallet .from{color:#888;font-size:11px}
-</style></head><body><div class="box">
+</style></head><body>${barHtml('ready', 100, 'Type what you need and press Search.')}<div class="box">
 <h1>Quick Commerce Search</h1><div class="sub">${esc(LOCATION)} · ${PLATFORMS.length} apps</div>
 <div id="picked"></div>
 <div class="field"><input id="q" placeholder="e.g. amul taaza milk 1 l, haldi 200 gm, eggs" autocomplete="off" autofocus><div id="list"></div></div>
@@ -1469,6 +1519,7 @@ async function ui() {
 <div><button onclick="saveWallet()">Save cards & offers</button> <span id="wmsg"></span></div></details>
 </div>
 <script>
+${BAR_JS}
 const CAT = ${JSON.stringify(catalog()).replace(/</g, '\\u003c')}, TOKEN = '${token}';
 let W = ${JSON.stringify(loadWallet()).replace(/</g, '\\u003c')};
 const APPS = ${JSON.stringify(PLATFORMS.map(p => p.name))};
@@ -1548,10 +1599,15 @@ async function go() {
   const query = q.value.split(',').map(s => s.trim()).filter(Boolean).join(', ');
   if (!query) return;
   document.getElementById('go').disabled = true;
+  started = true;
+  setBar('busy', 1, 'Starting the search.');
   const r = await fetch('/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN, query }) }).catch(() => null);
   if (r && r.ok) location.replace((await r.json()).url); // the results take this tab's place
-  else document.getElementById('msg').textContent = 'Could not start the search. Close this tab and click the desktop icon again.';
+  else { document.getElementById('msg').textContent = 'Could not start the search. Close this tab and click the desktop icon again.'; setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }
 }
+// The tool stops when this page is left for 20 minutes: then it must not go on saying it is ready.
+let started = false;
+setInterval(() => { if (!started) fetch('/alive').catch(() => { if (!started) setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }); }, 15000);
 </script></body></html>`;
 
   const job = await new Promise(resolve => {
@@ -1586,7 +1642,7 @@ async function go() {
         });
         return;
       }
-      res.statusCode = 404;
+      res.statusCode = req.url === '/alive' ? 204 : 404;
       res.end();
     }).listen(UI_PORT, '127.0.0.1', () => openInChrome(`http://127.0.0.1:${UI_PORT}/`));
     setTimeout(() => { server.close(); resolve(null); }, 20 * 60 * 1000).unref(); // give up after 20 idle minutes
