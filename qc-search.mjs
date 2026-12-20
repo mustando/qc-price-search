@@ -529,7 +529,7 @@ const BAR_JS = `function setBar(kind, pct, text) {
 
 const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f5f5f7;color:#1d1d1f}
-  h1{margin:0 0 4px} .sub{color:#666;margin-bottom:24px}
+  h1{margin:0 0 4px} .sub{color:#666;margin-bottom:12px}
   h2{font-size:18px;margin:28px 0 10px;display:flex;align-items:center;gap:8px}
   .dot{width:12px;height:12px;border-radius:50%} h2 a{font-size:13px;font-weight:400;color:#06c}
   .row{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px}
@@ -540,7 +540,7 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .status{font-size:12px;margin-top:2px;color:#1a7f37} .oos .status{color:#c00}
   .plat{position:absolute;top:8px;left:8px;color:#fff;font-size:11px;padding:2px 6px;border-radius:6px}
   .top{background:linear-gradient(135deg,#fff7d6,#e9f9ee);border:2px solid #f0c330;border-radius:16px;padding:4px 16px 16px;box-shadow:0 4px 14px #f0c33033}
-  .top h2{margin-top:14px;color:#7a5a00}
+  .top h2{margin:10px 0 6px;color:#7a5a00} .top+.top{margin-top:10px}
   .card:has(.best){outline:3px solid #1a7f37}
   .best{position:absolute;top:8px;right:8px;background:#1a7f37;color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px}
   .partial{font-size:11px;font-weight:600;color:#8a5300;background:#fff1d6;border-radius:6px;padding:3px 6px;margin-top:4px;line-height:1.35}
@@ -555,8 +555,7 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .basket .total td{font-weight:700;background:#fafafa} .basket td.win{background:#1a7f37;color:#fff}
   .early td{white-space:normal;min-width:84px;vertical-align:top}
   .basket small{display:block;font-weight:400;font-size:11px;color:#888} .basket td.win small{color:#d8f5df}
-  .offers .best{position:static;margin-left:4px} .offers td{white-space:normal}
-  h1.item{margin-top:48px;padding-top:14px;border-top:3px solid #ddd}
+  .offers .best{position:static;margin-left:4px} .offers td{white-space:normal} .offers .basket th,.offers .basket td{padding:7px 8px} .offers .basket td.tick+td{text-align:left;white-space:nowrap} .offers .basket td.tick+td small{white-space:normal} .offers .basket th:nth-child(2){text-align:left} .offers .basket td.tick~td:nth-child(4){white-space:nowrap} .offers .basket td.tick~td:nth-child(4) small{white-space:normal}
   .pickwrap{flex:0 0 190px;display:flex;flex-direction:column;gap:6px} .pickwrap .card{flex:none}
   .pickwrap select,.hidden select{width:100%;font-size:12px;padding:4px;border:1px solid #d6c27a;border-radius:6px;background:#fff}
   .mine{font-size:11px;font-weight:600;color:#1a7f37;background:#e3f6e8;border-radius:6px;padding:3px 6px;margin-top:4px}
@@ -570,14 +569,20 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   details.help{cursor:default} details.help summary{cursor:pointer}
   .past{font-size:11px;color:#777;margin-top:2px} .past.good{color:#1a7f37;font-weight:600} .past.bad{color:#a8741a}
   .use{font:inherit;font-size:11px;margin:0 0 0 6px;padding:0;border:0;background:none;color:#06c;cursor:pointer;text-decoration:underline} .chip.used{color:#999} .chip.used s{color:#999}
-  .tick{display:block;margin-top:4px;font-size:13px;font-weight:600;color:#1a7f37;cursor:pointer;white-space:nowrap} .tick input{width:16px;height:16px;vertical-align:-3px;cursor:pointer}
+  .offers .basket td.tick{text-align:center;width:60px} .offers .basket th:first-child{width:60px} .tick input{width:19px;height:19px;margin:0;vertical-align:middle;cursor:pointer}
   .split{font-size:15px;background:#fff;border:1px solid #f0c330;border-radius:12px;padding:10px 14px;margin:12px 0} .split small{display:block;color:#666;font-size:12px;margin-top:4px} .split div{margin-top:10px} .split ul{margin:4px 0;padding-left:22px;font-size:14px}
   .split button{font:inherit;font-weight:600;padding:9px 14px;margin-top:12px;border:0;border-radius:8px;background:#1a7f37;color:#fff;cursor:pointer} .split button:disabled{opacity:.45;cursor:default}
   .chip.promo{border-color:#f0c330;background:#fffbe8;font-weight:600} .chip.on{border-color:#1a7f37;background:#e3f6e8;color:#1a7f37;font-weight:700}
   .list div{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #0001} .list div span{flex:1;font-size:15px} .list div b{min-width:18px;text-align:center}
   .list input{flex:1;font-size:15px;padding:8px 10px;border:1px solid #d6c27a;border-radius:8px;min-width:0} .list button{font:inherit;font-size:13px;padding:5px 10px;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer} .list button:disabled,.list input:disabled{opacity:.45;cursor:default}
   .list button.go{background:#1a7f37;border-color:#1a7f37;color:#fff;font-weight:600} .list form{display:flex;gap:8px;margin-top:10px}
-  #retry{display:block;border:0;margin-top:14px} #retry h3{font-size:14px;margin:0 0 4px;color:#7a5a00} #retry p{margin:6px 0} #retry span{font-size:13px} #retry .dot{display:inline-block;margin-right:6px} #retry b{min-width:0} #retry small{display:block;color:#777} #retry .miss{color:#a03c00}
+  #retry{margin-top:4px} #retry>summary{font-size:14px;padding:6px 0 2px} #retry p{margin:6px 0} #retry span{font-size:13px} #retry .dot{display:inline-block;margin-right:6px} #retry b{min-width:0} #retry small{display:block;color:#777} #retry .miss{color:#a03c00}
+  .fold{padding:0 16px;margin-top:10px;scroll-margin-top:80px;box-shadow:none} .fold[open]{padding-bottom:14px} .fold>summary,#retry>summary{cursor:pointer;font-weight:700;color:#7a5a00;padding:8px 0} .fold>summary:hover,#retry>summary:hover{text-decoration:underline}
+  .sum{font-weight:400;font-size:13px;color:#555;margin-left:10px} .fold .apps{box-shadow:none}
+  #list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(380px,100%),1fr));gap:0 28px;border:0;padding:0;align-items:stretch} .na2{color:#888;font-size:12px}
+  .items{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(440px,100%),1fr));gap:8px 12px} .items .fold{margin:0;min-width:0} .items .fold[open]{grid-column:1/-1}
+  h1:has(+.sub),h1+.sub{display:inline-block;margin-right:14px} .split .parts>div{margin-top:0} .split .parts{margin-top:6px}
+  .parts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 24px}
   .mix{scroll-margin-top:80px} .mix select{width:100%;min-width:220px;font-size:13px;padding:6px;border:1px solid #d6c27a;border-radius:8px;background:#fff} .mix .basket td{white-space:normal} .mix .basket{margin-bottom:12px}
   .mix button{font:inherit;font-size:13px;padding:7px 12px;margin:0 6px 10px 0;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer} .mix button.go{background:#1a7f37;border-color:#1a7f37;color:#fff;font-weight:600;font-size:15px} .mix button:disabled{opacity:.45;cursor:default}
   .deal details{font-size:12px;color:#777;line-height:1.5} .deal img{max-width:560px;width:100%;border-radius:8px}
@@ -597,18 +602,21 @@ function renderPage(items, cart = null, live = null) {
   const history = loadHistory();
   for (const it of data) for (const a of it.apps) for (const x of a.products) x.past = pastPrice(history, a.name, x);
   const multi = items.length > 1;
-  const topBox = i => `<section class="top"><h2>🏷️ Top match on each app, cheapest first</h2><div id="top${i}"></div>
-<p class="help">Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p></section>`;
+  // a drop-down: its title carries the main result (filled in by foldTitles), so it can stay shut
+  const fold = (id, title, inner, cls = '', open = false) => `<details class="top fold ${cls}" id="${id}"${open ? ' open' : ''}><summary>${title}<span class="sum" id="${id}-sum"></span></summary>${inner}</details>`;
+  const topBox = i => `<div id="top${i}"></div>
+<p class="help">Cheapest first. Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p>`;
   const offersBox = `<section class="top offers"><h2>💰 What you'd actually pay</h2><div id="offers"></div></section>
-<section class="top mix" id="mix"><h2>🛒 Your final cart: choose any product from any app</h2><div id="mixpick"></div><div id="mixpay"></div></section>
-<section class="top deals"><h2>🎁 Offers for this cart</h2><div id="deals"></div></section>`;
-  const listBox = cart ? `<section class="top list"><h2>📝 Your list</h2><div id="list" style="display:block;border:0;padding:0"></div>
-<form id="addform"><input id="additem" placeholder="Add an item, e.g. haldi 200 gm (commas for several, x2 for two)" autocomplete="off"><button class="go">+ Add</button></form>${retryBox(items)}<p class="help" id="listmsg"></p></section>` : '';
+${fold('mix', '🛒 Your final cart: choose any product from any app', '<div id="mixpick"></div><div id="mixpay"></div>', 'mix')}
+${fold('offerbox', '🎁 Offers for this cart', '<div id="deals"></div>', 'deals')}`;
+  const listBox = cart ? `<section class="top list"><h2>📝 Your list</h2><div id="list"></div>
+<form id="addform"><input id="additem" placeholder="Add an item, e.g. haldi 200 gm (commas for several, x2 for two)" autocomplete="off"><button class="go">+ Add</button></form><p class="help" id="listmsg" style="margin:0"></p>${retryBox(items)}</section>` : '';
   const body = multi
     ? `<h1>Shopping list · ${items.length} items</h1>${stamp()}${listBox}${offersBox}
-<section class="top"><h2>🧺 Basket: item prices on each app</h2><div id="basket"></div></section>
-${items.map((it, i) => `<h1 class="item" id="item${i}">${i + 1}. “${esc(it.query)}”${times(it)}</h1>${topBox(i)}${appRows(it.results)}`).join('')}`
-    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
+${fold('basketbox', '🧺 Basket: item prices on each app', '<div id="basket"></div>')}
+<h2>🏷️ Each item: every app's match, and where to change a wrong one</h2><div class="items">
+${items.map((it, i) => fold(`item${i}`, `${i + 1}. ${esc(it.query)}${times(it)}`, topBox(i) + appRows(it.results))).join('')}</div>`
+    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${fold('item0', '🏷️ Top match on each app', topBox(0) + appRows(items[0].results), '', true)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
     `${cart ? barHtml('busy', 0, 'Opening the results…') : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))}, OFFERS = ${json(knownOffers())};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
@@ -627,9 +635,9 @@ function retryBox(items) {
   }).sort((a, b) => b.failed.length - a.failed.length);
   const bad = rows.filter(x => x.failed.length).map(x => x.p.name);
   const button = (names, label) => `<button data-retry="${esc(names.join('|'))}">🔄 ${label}</button>`;
-  return `<div id="retry"><h3>🔄 Search an app again</h3>${bad.length > 1 ? `<p>${button(bad, `Retry all ${bad.length} apps with missing results`)}</p>` : ''}${rows.map(({ p, failed }) => `<div${failed.length ? ' class="miss"' : ''}><span><i class="dot" style="background:${p.color}"></i><b>${esc(p.name)}</b> ${failed.length
+  return `<details id="retry"><summary>🔄 Re-search in any app${bad.length ? `<span class="sum">⚠ missing results: ${esc(bad.join(', '))}</span>` : ''}</summary>${bad.length > 1 ? `<p>${button(bad, `Retry all ${bad.length} apps with missing results`)}</p>` : ''}${rows.map(({ p, failed }) => `<div${failed.length ? ' class="miss"' : ''}><span><i class="dot" style="background:${p.color}"></i><b>${esc(p.name)}</b> ${failed.length
     ? `⚠ nothing for ${esc(failed.map(x => x.it.query).join(', '))}<small>${esc(failed[0].r?.error || '')} <a href="${esc(failed[0].r?.url || p.home)}" target="_blank">See its page ↗</a></small>`
-    : items.length > 1 ? `✓ found all ${items.length} items` : '✓ found it'}</span>${button([p.name], failed.length ? 'Retry' : 'Search again')}</div>`).join('')}</div>`;
+    : items.length > 1 ? `✓ found all ${items.length} items` : '✓ found it'}</span>${button([p.name], failed.length ? 'Retry' : 'Search again')}</div>`).join('')}</details>`;
 }
 
 // Shown while searching: each app's pick and price as soon as that app answers.
@@ -766,7 +774,7 @@ const ticked = name => !!(LIVE && !LIVE.mix && LIVE.apps && LIVE.apps[name]); //
 const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); // what decides an app's cart total
 const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
 const r2 = n => rs(Math.round(n * 100) / 100);
-const seenOn = o => o.day ? '<small>as seen ' + (o.day === new Date().toLocaleDateString('en-CA') ? 'today' : 'on ' + dayName(o.day)) + '</small>' : '';
+const seenOn = o => o.day ? ' <span class="na2">seen ' + (o.day === new Date().toLocaleDateString('en-CA') ? 'today' : dayName(o.day)) + '</span>' : '';
 const offerText = o => (o.kind === 'pct' ? o.value + '% off' + (o.max ? ' up to ' + rs(o.max) : '') : rs(o.value) + (o.promo ? ' cashback' : ' off'))
   + (o.bank ? ' with ' + o.bank + (o.cardType ? ' ' + o.cardType + ' card' : '') : o.promo ? '' : ' coupon') + (o.min ? ' above ' + rs(o.min) : '');
 // Offers remembered from earlier carts, for what hasn't been read this time.
@@ -920,8 +928,8 @@ function offersTable() {
   const finished = (any || mixing) && CART && LIVE.settled && !running && !LIVE.gone && !searching;
   readyOn = !finished ? null : mixing ? (LIVE.keepNote ? '' : Object.keys(LIVE.apps).join(' + ')) : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
   const ready = !finished ? '' : readyOn ? '<div class="ready">✅ Ready to order on ' + esc(readyOn) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
-  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + ', going by the fees and offers it remembers.' : '')
-    + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one. To buy from more than one app, use <a href="#mix">Your final cart</a> below.</small></p>';
+  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 ' + (guess[0] ? 'Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '. ' : '') + 'Tick an app to add to its cart.'
+    + '<small>Ticking empties that app\'s cart, adds your items and reads the real fees and offers. Tick several and your items stay only in the cheapest. To buy from more than one app, use <a href="#mix">Your final cart</a>.</small></p>';
   const head = (LIVE && LIVE.gone ? '<p class="help">The tool has stopped (it waits 30 minutes after a search). Search again to fill a cart.</p>' : '') + invite + ready
     + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart' + (mixing ? '.' : ', now the cheapest.') : mixing ? 'Filling your final cart and reading the delivery fees and offers.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
     + (best ? '<p class="winner">' + (redo && !LIVE.read ? 'Cheapest so far: <b>' : done.length > 1 ? '✅ Cheapest of the ' + done.length + ' you ticked: <b>' : '✅ <b>') + esc(best.name) + '</b>, effectively <b>' + r2(best.net) + '</b>' + (best.card ? ', paying with ' + esc(best.card.name) : '') + '.<small>'
@@ -929,14 +937,15 @@ function offersTable() {
     + (best && best.differs && !running ? '<p class="help">⚠ ' + esc(best.name) + ' does not have every item exactly as you asked: ' + esc(best.differs) + '.</p>' : '')
     // an app that could beat the winner, or has the exact items the winner lacks, but whose cart could not be read
     + (running ? '' : est.filter(r => !r.differs && best && (best.differs || r.net < best.net)).map(r => '<p class="help">⚠ <b>' + esc(r.name) + '</b> has every item you asked for, at about ' + r2(r.net) + ', but the tool could not check its cart. Look there before you pay.</p>').join(''));
-  const row = r => '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (CART && !(LIVE && LIVE.gone) ? '<label class="tick"><input type="checkbox" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '> Add to cart</label>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
-    + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + (r.guess ? '<small>estimate</small>' : '') : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
+  const canTick = CART && !(LIVE && LIVE.gone);
+  const row = r => '<tr>' + (canTick ? '<td class="tick"><input type="checkbox" aria-label="Add to cart on ' + esc(r.name) + '" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '></td>' : '') + '<td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
+    + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + '' : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
         + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
     + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>' + seenOn(o)).join('<br>') || '—')
-    + (r.next ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + '<small>' + r.rate + '% back</small>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
-    + (r.back || r.promoBack ? r2(r.back + r.promoBack) + '<small>' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '</small>' : '—')
+    + (r.next && r.bill ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + ' <span class="na2">' + r.rate + '%</span>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
+    + (r.back || r.promoBack ? '<span title="' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '">' + r2(r.back + r.promoBack) + (r.promoBack ? ' <span class="na2">incl. ' + r2(r.promoBack) + ' from the app</span>' : '') + '</span>' : '—')
     + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
-  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>'
+  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
     + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
@@ -1026,10 +1035,10 @@ function splitBox(best) {
   const names = s.parts.map(x => esc(x.name)).join(' and '), busy = searching || (LIVE && LIVE.running);
   return '<div class="split">🔀 <b>' + (one ? 'Better to split this order: about ' + r2(one.net - s.net) + ' less' : 'Split this order: no single app can take the whole list') + '</b><br>'
     + 'Buy from ' + names + ' for about <b>' + r2(s.net) + '</b>' + (one ? ' in all, instead of ' + (one.bill ? '' : 'about ') + r2(one.net) + ' on ' + esc(one.name) : ' in all') + '.'
-    + s.parts.map(x => '<div><span class="dot" style="display:inline-block;background:' + colorOf(x.name) + '"></span> <b>' + esc(x.name) + '</b>, ' + r2(x.r.net) + '<ul>' + x.items.map(i => '<li>' + (i.count > 1 ? i.count + ' × ' : '') + esc(i.p.name) + (i.p.qty ? ' · ' + esc(i.p.qty) : '') + ', ' + rs(i.p.price) + '</li>').join('')
-      + '</ul><small>' + r2(x.r.items) + ' + ' + (x.r.fees ? r2(x.r.fees) + ' fees' : 'no fees') + (x.r.off ? ' − ' + r2(x.r.off) + ' offer' : '') + (x.r.back + x.r.promoBack ? ' − ' + r2(x.r.back + x.r.promoBack) + ' cashback' : '') + (x.r.card ? ', paying with ' + esc(x.r.card.name) : '') + '</small></div>').join('')
+    + '<div class="parts">' + s.parts.map(x => '<div><span class="dot" style="display:inline-block;background:' + colorOf(x.name) + '"></span> <b>' + esc(x.name) + '</b>, ' + r2(x.r.net) + '<ul>' + x.items.map(i => '<li>' + (i.count > 1 ? i.count + ' × ' : '') + esc(i.p.name) + (i.p.qty ? ' · ' + esc(i.p.qty) : '') + ', ' + rs(i.p.price) + '</li>').join('')
+      + '</ul><small>' + r2(x.r.items) + ' + ' + (x.r.fees ? r2(x.r.fees) + ' fees' : 'no fees') + (x.r.off ? ' − ' + r2(x.r.off) + ' offer' : '') + (x.r.back + x.r.promoBack ? ' − ' + r2(x.r.back + x.r.promoBack) + ' cashback' : '') + (x.r.card ? ', paying with ' + esc(x.r.card.name) : '') + '</small></div>').join('') + '</div>'
     + (CART && !(LIVE && LIVE.gone) ? '<button class="go" onclick="fillSplit()"' + (busy ? ' disabled' : '') + '>🛒 Empty both carts and split it: ' + names + '</button>' : '')
-    + '<small>' + (CART && !(LIVE && LIVE.gone) ? 'The tool empties the carts on ' + names + ', puts each item in the right one, and reads the real fees. Items it put in other apps\' carts are taken out. ' : '') + 'Until then, fees and offers are estimates from carts seen before.</small></div>';
+    + '<small>' + (CART && !(LIVE && LIVE.gone) ? 'Items the tool put in other apps\' carts are taken out. ' : '') + 'Fees and offers are estimates until the carts are filled.</small></div>';
 }
 // "Add ₹40 more and pay less": where a slightly bigger cart costs less in all than the cheapest one does now. It only goes
 // by what today's bill says about free delivery and the minimum order, and by the offers' own minimums: fees change with
@@ -1079,7 +1088,7 @@ function drawList() {
     const b = (act, label, title, no) => '<button data-i="' + i + '" data-act="' + act + '" title="' + title + '"' + (no ? ' disabled' : off) + '>' + label + '</button>';
     return i === editing ? '<div><input id="edititem" value="' + esc(it.query) + '" autocomplete="off"' + off + '>' + b('save', 'Search', 'Search this instead') + b('cancel', 'Cancel', 'Keep it as it was') + '</div>'
       : '<div><span>' + esc(it.query) + '</span>' + b('less', '−', 'One less', it.count < 2) + '<b>' + it.count + '</b>' + b('more', '+', 'One more', it.count > 19)
-        + b('edit', '✎ Edit', 'Change this item') + b('remove', '✕ Remove', DATA.length < 2 ? 'The only item: edit it instead' : 'Take it off the list', DATA.length < 2) + '</div>';
+        + b('edit', '✎', 'Change this item') + b('remove', '✕', DATA.length < 2 ? 'The only item: edit it instead' : 'Take it off the list', DATA.length < 2) + '</div>';
   }).join('');
   for (const e of document.querySelectorAll('#addform input, #addform button, #retry button')) e.disabled = !!off;
 }
@@ -1234,6 +1243,17 @@ function render() {
   if (b) b.innerHTML = basket();
   drawList();
   renderPay();
+  foldTitles();
+}
+// The main result in each drop-down's title.
+function foldTitles() {
+  const put = (id, text) => { const e = document.getElementById(id + '-sum'); if (e) e.textContent = text; };
+  DATA.forEach((it, i) => {
+    const low = lowest(i, appNames), other = it.apps.map(entry).filter(e => inStock(e) && !e.exact).length;
+    put('item' + i, low ? 'lowest ' + rs(low.p.price) + ' on ' + low.app.name + (other ? ' · ' + other + ' app' + (other > 1 ? 's' : '') + ' not an exact match' : '') : '⚠ no exact match: pick a product');
+  });
+  const win = document.querySelector('#basket td.win');
+  put('basketbox', win ? 'cheapest full basket ' + win.firstChild.textContent + ' on ' + win.closest('table').rows[0].cells[win.cellIndex].textContent.trim() : 'no app has every item');
 }
 // Only what the cart checks change, so an open product dropdown is left alone while a check runs.
 function renderPay() {
@@ -1242,8 +1262,23 @@ function renderPay() {
   const open = [...document.querySelectorAll('#deals details')].map(d => d.open);
   document.getElementById('deals').innerHTML = dealsBox();
   document.querySelectorAll('#deals details').forEach((d, i) => { d.open = !!open[i]; });
+  const rows = mixRows(), on = document.querySelectorAll('#deals .chip.on').length, offers = document.querySelectorAll('#deals .chip:not(.used)').length;
+  document.getElementById('mix-sum').textContent = rows.length ? rows.map(r => r.name).join(' + ') + ', ' + (rows.every(r => r.bill) ? '' : 'about ') + r2(rows.reduce((t, r) => t + r.net, 0)) + (rows.some(r => r.noFee) ? ' before delivery fees' : '') : '';
+  document.getElementById('offerbox-sum').textContent = offers ? offers + ' for your cards' + (on ? ', ' + on + ' counted above' : '') : '';
   drawBar();
 }
+// The drop-downs you open or shut stay that way: for every search, and those of one item while this search is open.
+const folds = [...document.querySelectorAll('details.fold')];
+const foldStore = d => /^item/.test(d.id) ? [sessionStorage, 'qcfold|' + MIX_KEY + '|' + (DATA.length > 1 ? DATA[d.id.slice(4)].query : 'only')] : [localStorage, 'qcfold|' + d.id];
+for (const d of folds) {
+  const [store, key] = foldStore(d), was = store.getItem(key);
+  if (was) d.open = was === 'open';
+  d.querySelector('summary').addEventListener('click', () => store.setItem(key, d.open ? 'shut' : 'open')); // before it changes
+}
+document.addEventListener('click', e => {
+  const a = e.target.closest('a[href^="#"]'), d = a && document.getElementById(a.hash.slice(1));
+  if (d && d.matches('details')) d.open = true;
+});
 render();
 const resume = s => {
   LIVE = s;
