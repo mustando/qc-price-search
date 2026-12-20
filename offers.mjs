@@ -134,7 +134,8 @@ export function cartCashback(text, app, items) {
 
 // ---------- Banner pictures ("₹50 cashback above ₹499") ----------
 const CACHE = resolve(import.meta.dirname, 'banner-cache.json'); // a picture never changes, so each is read once
-const loadCache = () => { try { return JSON.parse(readFileSync(CACHE, 'utf8')); } catch { return {}; } };
+const CACHE_V = 2; // raised when the reading improves, so that pictures read wrongly before are read again
+const loadCache = () => { try { const c = JSON.parse(readFileSync(CACHE, 'utf8')); return c.v === CACHE_V ? c : {}; } catch { return {}; } };
 const OCR = resolve(import.meta.dirname, 'ocr.ps1');
 
 // pictures: { name: dataUrl } -> { name: lines }
@@ -150,18 +151,28 @@ async function readText(pictures) {
 
 // OCR sees "₹" as "*", "?", "e", "f"... : turn that back into "₹" when a number follows.
 const rupees = t => t.replace(/(^|[\s(])[*?ef€£¥R:=]{1,2}\s?(?=\d)/g, '$1₹');
-const amountIn = t => { const m = rupees(t).replace(/,/g, '').match(/^[^\da-z]*(\d{2,4})[^\da-z%]*$/i); return m ? +m[1] : null; };
+// One reading of an amount: { n, sure }. Not sure = no ₹ was seen, so its first digit may be the ₹ itself ("₹499" read as "7499").
+const amountIn = t => { const s = rupees(t).replace(/,/g, ''), m = s.match(/^[^\da-z]*(\d{2,5})[^\da-z%]*$/i); return m ? { n: +m[1], sure: /[₹*]/.test(s) } : null; };
+const noSign = n => +String(n).slice(1);
 
-// Several readings of one number: the most common, and "799" next to "99" means the ₹ was read as a 7.
+// Several readings of one amount, when none of them settles whether a leading 7 is the ₹: worth another look.
+export const unsettled = list => {
+  const seen = list.filter(r => r && r.n);
+  return !seen.some(r => r.sure || seen.some(x => x.n === noSign(r.n))) && seen.filter(r => /^7/.test(r.n)).length >= seen.length * 2 / 3;
+};
+// The amount they show: the most common of those where the ₹ was seen. Without any, "7499" or "4499" next to "499" is a
+// misread ₹, and so is a 7 that starts nearly all of them: the ₹ is always printed, and no reading showed it as anything else.
 export function vote(list) {
-  const seen = list.filter(n => n);
+  const seen = list.filter(r => r && r.n), sure = seen.filter(r => r.sure);
   if (!seen.length) return null;
-  const fixed = seen.map(n => (/^7\d{2,3}$/.test(n) && seen.includes(+String(n).slice(1)) ? +String(n).slice(1) : n));
+  const all7 = unsettled(seen);
+  const ns = (sure.length ? sure : seen).map(r => r.n);
+  const fixed = sure.length ? ns : ns.map(n => ((all7 && /^7/.test(n) && noSign(n) >= 10) || (/^[47]/.test(n) && ns.includes(noSign(n))) ? noSign(n) : n));
   const count = n => fixed.filter(x => x === n).length;
   return fixed.reduce((a, b) => (count(b) > count(a) ? b : a));
 }
 
-// Pairs each "above ₹499" in a banner with the amount printed above it. Returns [{ value, min, box }], value null if unread.
+// Pairs each "above ₹499" in a banner with the amount printed above it. Returns [{ value, min, box, minBox }] with readings, value null if unread.
 export function tiersIn(lines) {
   const overlap = (a, b) => Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 0;
   return lines.filter(l => /^above\b/i.test(l.t)).map(a => {
@@ -170,7 +181,7 @@ export function tiersIn(lines) {
     const min = same ?? (below ? amountIn(below.t) : null);
     const over = lines.filter(l => l !== a && overlap(l, a) && l.y < a.y && a.y - (l.y + l.h) < a.h).sort((p, q) => q.y - p.y)[0];
     if (!min || (over && amountIn(over.t) === null && /[a-z]{3}/i.test(over.t))) return null; // "Free Delivery above ₹99"
-    return { value: over ? amountIn(over.t) : null, min, box: a };
+    return { value: over ? amountIn(over.t) : null, min, box: a, minBox: same ? a : below };
   }).filter(Boolean);
 }
 
@@ -244,12 +255,15 @@ export async function readBanners(context, p) {
         const spots = [];
         for (const t of reads.flatMap(tiersIn)) {
           const s = spots.find(x => Math.abs(x.box.x - t.box.x) < 40 && Math.abs(x.box.y - t.box.y) < 40);
-          if (s) { s.values.push(t.value); s.mins.push(t.min); } else spots.push({ box: t.box, values: [t.value], mins: [t.min] });
+          if (s) { s.values.push(t.value); s.mins.push(t.min); } else spots.push({ box: t.box, minBox: t.minBox, values: [t.value], mins: [t.min] });
         }
-        for (const s of spots.filter(x => !vote(x.values))) { // amount not read: crop just that part and try again
-          const b = s.box, crop = { x: Math.max(0, b.x - b.w * .35), y: Math.max(0, b.y - b.h * 2.9), w: b.w * 1.7, h: b.h * 2.7 };
-          const again = await readText(await draw([.4, .5, .6, .75, .85, 1].map((scale, k) => ({ key: `c${k}`, url, scale, crop }))));
-          s.values = Object.values(again).map(ls => +((ls.map(l => l.t).join(' ').match(/(\d{2,4})\D*off/i) || [])[1] || 0));
+        // an amount not read, or perhaps with its ₹ read as a 7: crop just that part and try again
+        const lookAgain = async (url, crop) => Object.values(await readText(await draw([.4, .5, .6, .75, .85, 1].map((scale, k) => ({ key: `c${k}`, url, scale, crop })))))
+          .map(ls => rupees(ls.map(l => l.t).join(' ')).replace(/,/g, '').match(/([₹*]?)\s*(?<!\d)(\d{2,5})\D*off/i)).map(m => m && { n: +m[2], sure: !!m[1] });
+        for (const s of spots) {
+          const b = s.box, m = s.minBox;
+          if (unsettled(s.values)) s.values.push(...await lookAgain(url, { x: Math.max(0, b.x - b.w * .35), y: Math.max(0, b.y - b.h * 2.9), w: b.w * 1.7, h: b.h * 2.7 }));
+          if (unsettled(s.mins)) s.mins.push(...await lookAgain(url, { x: Math.max(0, m.x - m.h * .6), y: Math.max(0, m.y - m.h * .2), w: m.w + m.h * .75, h: m.h * 1.4 }));
         }
         for (const s of spots) {
           const value = vote(s.values), min = vote(s.mins);
@@ -260,15 +274,17 @@ export async function readBanners(context, p) {
         }
       }
       // One-line banners: "Flat ₹50 Off on orders above ₹1,099", "10% Instant Discount on SBI Debit Cards"
+      const signs = whole.includes('₹'), bare = /\b(above|over|up ?to|flat|save|get)\s+7(?=\d{2,4}\b)/gi;
       for (const l of reads.flat()) {
+        if (!signs) l.t = l.t.replace(bare, '$1 ₹'); // no ₹ seen anywhere in this picture: they were read as 7s
         const o = parseOffer(l.t, p.name, 'home page');
-        if (o && (o.min || o.bank) && !ONE_PRODUCT(l.t) && !(o.kind === 'flat' && o.value > o.min * 0.4)) add(o);
+        if (o && !/\b(above|over|up ?to)\s+\d{2}/i.test(l.t) && (o.min || o.bank) && !ONE_PRODUCT(l.t) && !(o.kind === 'flat' && o.value > o.min * 0.4)) add(o);
       }
       cache[fresh[n]] = offers;
     }
     const add = Object.fromEntries(fresh.map(src => [src, cache[src]]).filter(([, v]) => v));
     if (found.length) add['home ' + p.name] = { at: Date.now(), pictures: found };
-    writeFileSync(CACHE, JSON.stringify({ ...loadCache(), ...add }, null, 1));
+    writeFileSync(CACHE, JSON.stringify({ ...loadCache(), ...add, v: CACHE_V }, null, 1));
     return found.flatMap(src => cache[src] || []);
   } finally { await page.close().catch(() => {}); }
 }
