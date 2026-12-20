@@ -136,7 +136,7 @@ export function cartCashback(text, app, items) {
 
 // ---------- Banner pictures ("₹50 cashback above ₹499") ----------
 const CACHE = resolve(import.meta.dirname, 'banner-cache.json'); // a picture never changes, so each is read once
-const CACHE_V = 2; // raised when the reading improves, so that pictures read wrongly before are read again
+const CACHE_V = 3; // raised when the reading improves, so that pictures read wrongly before are read again
 const loadCache = () => { try { const c = JSON.parse(readFileSync(CACHE, 'utf8')); return c.v === CACHE_V ? c : {}; } catch { return {}; } };
 const OCR = resolve(import.meta.dirname, 'ocr.ps1');
 
@@ -172,6 +172,16 @@ export function vote(list) {
   const fixed = sure.length ? ns : ns.map(n => ((all7 && /^7/.test(n) && noSign(n) >= 10) || (/^[47]/.test(n) && ns.includes(noSign(n))) ? noSign(n) : n));
   const count = n => fixed.filter(x => x === n).length;
   return fixed.reduce((a, b) => (count(b) > count(a) ? b : a));
+}
+
+// A last check on "₹200 above ₹1499", whatever the readings agreed on: PCs differ in how they misread the ₹. No grocery offer
+// asks for ₹10,000, gives under 2% or over 40% of its minimum, so then the first digit of one of them is the ₹; and if both
+// start with a 7, both 7s are. Returns [value, min], or null when they still make no sense.
+export function sensible(value, min) {
+  if (!value || !min) return null;
+  const ok = (v, m) => v >= 10 && m < 10000 && v >= m * 0.02 && v <= m * 0.4, v7 = noSign(value), m7 = noSign(min);
+  if (/^7/.test(value) && /^7/.test(min) && ok(v7, m7)) return [v7, m7];
+  return [[value, min], [value, m7], [v7, min], [v7, m7]].find(x => ok(...x)) || null;
 }
 
 // Pairs each "above ₹499" in a banner with the amount printed above it. Returns [{ value, min, box, minBox }] with readings, value null if unread.
@@ -268,8 +278,8 @@ export async function readBanners(context, p) {
           if (unsettled(s.mins)) s.mins.push(...await lookAgain(url, { x: Math.max(0, m.x - m.h * .6), y: Math.max(0, m.y - m.h * .2), w: m.w + m.h * .75, h: m.h * 1.4 }));
         }
         for (const s of spots) {
-          const value = vote(s.values), min = vote(s.mins);
-          if (!value || value > min * 0.4) continue; // misread
+          const [value, min] = sensible(vote(s.values), vote(s.mins)) || [];
+          if (!value) continue; // misread
           const back = /cashback/i.test(whole);
           add({ app: p.name, bank: '', cardType: '', kind: 'flat', value, min, max: 0, promo: back, from: 'home page',
             text: `₹${value} ${back ? 'cashback' : 'off'} above ₹${min}` });
@@ -280,6 +290,7 @@ export async function readBanners(context, p) {
       for (const l of reads.flat()) {
         if (!signs) l.t = l.t.replace(bare, '$1 ₹'); // no ₹ seen anywhere in this picture: they were read as 7s
         const o = parseOffer(l.t, p.name, 'home page');
+        if (o && o.kind === 'flat' && o.min) { const fit = sensible(o.value, o.min); if (!fit) continue; [o.value, o.min] = fit; }
         if (o && !/\b(above|over|up ?to)\s+\d{2}/i.test(l.t) && (o.min || o.bank) && !ONE_PRODUCT(l.t) && !(o.kind === 'flat' && o.value > o.min * 0.4)) add(o);
       }
       cache[fresh[n]] = offers;

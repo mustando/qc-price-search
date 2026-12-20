@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { cartChange, cartFor, cartUrl, emptyCart, showCart } from './carts.mjs';
-import { awake, newTab, parseBill, parseOffers, readBanners } from './offers.mjs';
+import { awake, newTab, parseBill, parseOffers, readBanners, sensible } from './offers.mjs';
 import { ADDRESS, LOCATION } from './settings.mjs';
 
 // Paths are relative to this script, so the desktop shortcut works from anywhere.
@@ -115,7 +115,8 @@ function saveOffers(app, from, list, stack) {
 function knownOffers() {
   const weekday = new Date().toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
   return Object.fromEntries(Object.entries(readJson(OFFERS_FILE, {})).map(([app, x]) =>
-    [app, { ...x, offers: x.offers.filter(o => o.day >= weekAgo() && (!o.days || o.days.includes(weekday))) }]));
+    [app, { ...x, offers: x.offers.filter(o => o.day >= weekAgo() && (!o.days || o.days.includes(weekday))
+      && !(o.promo && o.from === 'home page' && String(sensible(o.value, o.min)) !== String([o.value, o.min]))) }])); // remembered from a misread banner
 }
 
 // Edit these if a platform changes its search URL.
