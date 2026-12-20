@@ -17,7 +17,7 @@ function payBest(app, items, fees, wallet, stack) {
   const biggest = list => list.reduce((a, o) => (!a || offerValue(o, items) > offerValue(a, items) ? o : a), null);
   const worth = o => (o ? offerValue(o, items) : 0);
   const ways = [null].concat(wallet.cards).map(card => {
-    const usable = offers.filter(o => items >= (o.min || 0) && fits(card, o));
+    const usable = offers.filter(o => items >= (o.min || 0) && items <= (o.most || Infinity) && fits(card, o));
     const coupon = biggest(usable.filter(o => !o.promo && !o.bank && !o.cardType));
     const bank = biggest(usable.filter(o => !o.promo && (o.bank || o.cardType)));
     const promo = biggest(usable.filter(o => o.promo));

@@ -110,6 +110,8 @@ export function parseOffers(text, app, from, cartItems = 0, seen = []) {
     const rest = more.join(' ').replace(/,/g, '');
     const days = (rest.match(/only on ([a-z, &]*day[a-z, &]*)/i) || [])[1];
     if (days && !days.toLowerCase().includes(today())) continue; // e.g. "only on Sundays"
+    if (days) o.days = days.toLowerCase();
+    if (most) o.most = +most[1];
     const min = rest.match(/(?:above|minimum (?:order )?value of)\s*(?:rs\.?|₹)\s*(\d+)/i);
     const more2 = rest.match(/(?:shop for|items worth|products worth) ₹\s*(\d+(?:\.\d+)?) more/i);
     if (!o.min) o.min = min ? +min[1] : 0;

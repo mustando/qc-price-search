@@ -28,6 +28,8 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 - Change the list at the top of the results page: add, edit or remove items, or press − and + for how many. Only new or
   edited items are searched; in a cart you ticked, only the items you added, removed or changed are touched.
 - An app's page didn't load, or it found nothing? Press **Retry** next to it under your list. Only that app is searched again.
+- Before anything is in a cart, the cheapest app is an estimate from the delivery fees and offers the tool remembers from your
+  earlier carts. Offers it hasn't seen for a week are forgotten.
 - Tick **Add to cart** on the apps you want. The tool **empties that app's cart first**, adds your items and reads the real
   delivery fees and offers. Tick several and your items stay only in the cheapest one.
 - When two apps together cost less than one, the page says so. One button **empties both carts** and puts each item in the right

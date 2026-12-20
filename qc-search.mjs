@@ -92,6 +92,32 @@ function saveFee(app, bill) {
   writeFileSync(FEES_FILE, JSON.stringify(seen));
 }
 
+// Each app's offers as last read, so that the cheapest app can be estimated before anything is in a cart:
+// { app: { stack, offers: [{ ...offer, day: last seen, minDay }] } }. Not seen for a week = forgotten.
+const OFFERS_FILE = resolve(import.meta.dirname, 'offers-seen.json');
+const weekAgo = () => dayOf(Date.now() - 7 * 24 * 3600 * 1000);
+// `from`: 'cart' or 'home page', where this list was read. It replaces what was read there before, except for offers that a cart
+// shows only at some sizes. An empty list changes nothing: the page with the offers may not have opened.
+function saveOffers(app, from, list, stack) {
+  if (!list.length) return;
+  const seen = readJson(OFFERS_FILE, {}), today = dayOf(Date.now()), sort = o => JSON.stringify([o.from, o.bank, o.cardType, o.kind, o.value, o.max]);
+  const old = (seen[app]?.offers || []).filter(o => o.day >= weekAgo()), now = new Map();
+  for (const o of list) {
+    // Some products don't count towards an offer's minimum, so the same offer asks more of some carts: keep the lowest.
+    const x = [now.get(sort(o)), old.find(y => sort(y) === sort(o) && y.minDay >= weekAgo())].filter(Boolean).reduce((a, b) => (b.min < a.min ? b : a), { min: o.min, minDay: today });
+    now.set(sort(o), { ...o, min: x.min, minDay: x.minDay, day: today });
+  }
+  const kept = old.filter(o => !now.has(sort(o)) && (o.from !== from || (from === 'cart' && (o.promo || o.most))));
+  seen[app] = { stack: stack ?? seen[app]?.stack ?? false, offers: [...now.values(), ...kept] };
+  writeFileSync(OFFERS_FILE, JSON.stringify(seen));
+}
+// The remembered offers that can count today.
+function knownOffers() {
+  const weekday = new Date().toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
+  return Object.fromEntries(Object.entries(readJson(OFFERS_FILE, {})).map(([app, x]) =>
+    [app, { ...x, offers: x.offers.filter(o => o.day >= weekAgo() && (!o.days || o.days.includes(weekday))) }]));
+}
+
 // Edit these if a platform changes its search URL.
 const PLATFORMS = [
   { name: 'Blinkit',          color: '#f8cb46', home: 'https://blinkit.com/',                  search: q => `https://blinkit.com/s/?q=${q}` },
@@ -585,7 +611,7 @@ ${items.map((it, i) => `<h1 class="item" id="item${i}">${i + 1}. “${esc(it.que
     : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${topBox(0)}${appRows(items[0].results)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
-    `${cart ? barHtml('busy', 0, 'Opening the results…') : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
+    `${cart ? barHtml('busy', 0, 'Opening the results…') : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))}, OFFERS = ${json(knownOffers())};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
 }
 
 // What a retry of an app searches: the items it found nothing for, or everything if it found something for each.
@@ -740,10 +766,15 @@ const ticked = name => !!(LIVE && !LIVE.mix && LIVE.apps && LIVE.apps[name]); //
 const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); // what decides an app's cart total
 const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
 const r2 = n => rs(Math.round(n * 100) / 100);
+const seenOn = o => o.day ? '<small>as seen ' + (o.day === new Date().toLocaleDateString('en-CA') ? 'today' : 'on ' + dayName(o.day)) + '</small>' : '';
 const offerText = o => (o.kind === 'pct' ? o.value + '% off' + (o.max ? ' up to ' + rs(o.max) : '') : rs(o.value) + (o.promo ? ' cashback' : ' off'))
   + (o.bank ? ' with ' + o.bank + (o.cardType ? ' ' + o.cardType + ' card' : '') : o.promo ? '' : ' coupon') + (o.min ? ' above ' + rs(o.min) : '');
-// Your own offers plus everything read from the carts and home pages this time.
-const walletNow = () => ({ cards: WALLET.cards, used: WALLET.used || {}, offers: WALLET.offers.concat(LIVE ? Object.values(LIVE.results).flatMap(r => r.offers || []) : [], LIVE ? Object.values(LIVE.promos).flat() : []) });
+// Offers remembered from earlier carts, for what hasn't been read this time.
+const readNow = name => !!(LIVE && LIVE.results[name] && LIVE.results[name].bill && !LIVE.results[name].error);
+const remembered = name => ((OFFERS[name] || {}).offers || []).filter(o => o.from === 'cart' ? !readNow(name) : !(LIVE && LIVE.promos[name]));
+const stackOf = name => readNow(name) ? !!LIVE.results[name].stack : !!(OFFERS[name] || {}).stack; // can a coupon and a card offer be combined there?
+// Your own offers plus everything read from the carts and home pages this time, or remembered.
+const walletNow = () => ({ cards: WALLET.cards, used: WALLET.used || {}, offers: WALLET.offers.concat(appNames.flatMap(remembered), LIVE ? Object.values(LIVE.results).flatMap(r => r.offers || []) : [], LIVE ? Object.values(LIVE.promos).flat() : []) });
 function payRows() {
   const w = walletNow();
   return appNames.map(name => {
@@ -760,9 +791,9 @@ function payRows() {
     if ((live && live.error) || !ticked(name)) {
       // no total from its cart (not ticked, or it could not be read): what it would cost with the fees seen before
       const fee = seenFees(name).filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0];
-      return { name, ...payBest(name, sum, fee ? fee.fees : 0, w, false), [live ? 'est' : 'guess']: live ? live.error : true, noFee: !fee, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; ') };
+      return { name, ...payBest(name, sum, fee ? fee.fees : 0, w, stackOf(name)), [live ? 'est' : 'guess']: live ? live.error : true, noFee: !fee, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; ') };
     }
-    return { name, ...payBest(name, sum, 0, w, false), step: same && LIVE.running ? LIVE.step[name] || 'waiting' : 'not checked: the tool has stopped, so search again' };
+    return { name, ...payBest(name, sum, 0, w, stackOf(name)), step: same && LIVE.running ? LIVE.step[name] || 'waiting' : 'not checked: the tool has stopped, so search again' };
   });
 }
 // ---- Your final cart: any product from any app for each item. It starts as the cheapest app, after fees; MIX holds what
@@ -838,7 +869,7 @@ function mixRows() {
     const same = LIVE && LIVE.apps && cartOf(LIVE.apps[name]) === cartOf(job), live = same && LIVE.results[name];
     if (live && live.bill && !live.error) return { name, job, ...payBest(name, live.bill.items, live.bill.fees, w, live.stack), bill: live.bill, minOrder: live.bill.minOrder, short: Math.max(0, live.bill.minOrder - live.bill.items) };
     const seen = seenFees(name), near = seen.filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0], minOrder = Math.max(0, ...seen.map(f => f.minOrder || 0));
-    return { name, job, ...payBest(name, sum, near ? near.fees : 0, w, false), noFee: !near, minOrder, short: Math.max(0, minOrder - sum), err: live && live.error, step: LIVE && LIVE.mix && LIVE.running && !live ? LIVE.step[name] || 'waiting' : '' };
+    return { name, job, ...payBest(name, sum, near ? near.fees : 0, w, stackOf(name)), noFee: !near, minOrder, short: Math.max(0, minOrder - sum), err: live && live.error, step: LIVE && LIVE.mix && LIVE.running && !live ? LIVE.step[name] || 'waiting' : '' };
   });
 }
 function mixPay() {
@@ -889,7 +920,7 @@ function offersTable() {
   const finished = (any || mixing) && CART && LIVE.settled && !running && !LIVE.gone && !searching;
   readyOn = !finished ? null : mixing ? (LIVE.keepNote ? '' : Object.keys(LIVE.apps).join(' + ')) : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
   const ready = !finished ? '' : readyOn ? '<div class="ready">✅ Ready to order on ' + esc(readyOn) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
-  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
+  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + ', going by the fees and offers it remembers.' : '')
     + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one. To buy from more than one app, use <a href="#mix">Your final cart</a> below.</small></p>';
   const head = (LIVE && LIVE.gone ? '<p class="help">The tool has stopped (it waits 30 minutes after a search). Search again to fill a cart.</p>' : '') + invite + ready
     + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart' + (mixing ? '.' : ', now the cheapest.') : mixing ? 'Filling your final cart and reading the delivery fees and offers.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
@@ -901,9 +932,9 @@ function offersTable() {
   const row = r => '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (CART && !(LIVE && LIVE.gone) ? '<label class="tick"><input type="checkbox" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '> Add to cart</label>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
     + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + (r.guess ? '<small>estimate</small>' : '') : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
         + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
-    + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>').join('<br>') || '—')
+    + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>' + seenOn(o)).join('<br>') || '—')
     + (r.next ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + '<small>' + r.rate + '% back</small>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
-    + (r.back || r.promoBack ? r2(r.back + r.promoBack) + '<small>' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '</small>' : '—')
+    + (r.back || r.promoBack ? r2(r.back + r.promoBack) + '<small>' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '</small>' : '—')
     + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
   return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
@@ -923,7 +954,8 @@ function dealsBox() {
     const others = ((live && live.seen) || []).concat(LIVE ? (LIVE.promos[name] || []).map(o => o.text) : []).filter((t, i, all) => !texts.has(t) && all.indexOf(t) === i);
     if (!list.length && (!live || (!live.bill && !others.length))) return '';
     const img = (list.find(o => o.img) || {}).img;
-    return '<div class="deal"><b><span class="dot" style="display:inline-block;background:' + colorOf(name) + '"></span> ' + esc(name) + '</b>'
+    const days = list.map(o => o.day).filter(Boolean).sort();
+    return '<div class="deal"><b><span class="dot" style="display:inline-block;background:' + colorOf(name) + '"></span> ' + esc(name) + '</b>' + (days.length ? ' <span class="none">remembered, as seen ' + (days[0] === new Date().toLocaleDateString('en-CA') ? 'today' : 'on ' + dayName(days[0])) + '</span>' : '')
       + list.slice(0, 8).map(o => { const key = offerKey(o), gone = w.used[key];
         const link = o.promo || !CART || (LIVE && LIVE.gone) ? '' : '<button class="use" data-key="' + esc(key) + '">' + (gone ? 'undo' : 'I\'ve used this') + '</button>';
         if (gone) return '<span class="chip used"><s>' + esc(offerText(o)) + '</s> used ' + dayName(gone) + link + '</span>';
@@ -965,7 +997,7 @@ function splitOrder() {
     if (k in memo) return memo[k];
     const seen = seenFees(name), near = seen.filter(f => f.items <= v).sort((x, y) => y.items - x.items)[0];
     if (!near || v < Math.max(...seen.map(f => f.minOrder || 0))) return memo[k] = null;
-    return memo[k] = payBest(name, v, near.fees, w, !!(LIVE && LIVE.results[name] && LIVE.results[name].stack));
+    return memo[k] = payBest(name, v, near.fees, w, stackOf(name));
   };
   let best = null;
   for (let a = 0; a < at.length; a++) for (let b = a + 1; b < at.length; b++) {
@@ -997,7 +1029,7 @@ function splitBox(best) {
     + s.parts.map(x => '<div><span class="dot" style="display:inline-block;background:' + colorOf(x.name) + '"></span> <b>' + esc(x.name) + '</b>, ' + r2(x.r.net) + '<ul>' + x.items.map(i => '<li>' + (i.count > 1 ? i.count + ' × ' : '') + esc(i.p.name) + (i.p.qty ? ' · ' + esc(i.p.qty) : '') + ', ' + rs(i.p.price) + '</li>').join('')
       + '</ul><small>' + r2(x.r.items) + ' + ' + (x.r.fees ? r2(x.r.fees) + ' fees' : 'no fees') + (x.r.off ? ' − ' + r2(x.r.off) + ' offer' : '') + (x.r.back + x.r.promoBack ? ' − ' + r2(x.r.back + x.r.promoBack) + ' cashback' : '') + (x.r.card ? ', paying with ' + esc(x.r.card.name) : '') + '</small></div>').join('')
     + (CART && !(LIVE && LIVE.gone) ? '<button class="go" onclick="fillSplit()"' + (busy ? ' disabled' : '') + '>🛒 Empty both carts and split it: ' + names + '</button>' : '')
-    + '<small>' + (CART && !(LIVE && LIVE.gone) ? 'The tool empties the carts on ' + names + ', puts each item in the right one, and reads the real fees. Items it put in other apps\' carts are taken out. ' : '') + 'Until then, fees are estimated from carts seen before.</small></div>';
+    + '<small>' + (CART && !(LIVE && LIVE.gone) ? 'The tool empties the carts on ' + names + ', puts each item in the right one, and reads the real fees. Items it put in other apps\' carts are taken out. ' : '') + 'Until then, fees and offers are estimates from carts seen before.</small></div>';
 }
 // "Add ₹40 more and pay less": where a slightly bigger cart costs less in all than the cheapest one does now. It only goes
 // by what today's bill says about free delivery and the minimum order, and by the offers' own minimums: fees change with
@@ -1551,12 +1583,12 @@ async function compareCarts(state, work) {
     if (/^cart shows/.test(r.error || '') && state.apps[n] === items) r = await run().catch(() => r); // an item was missed or left over: start over once
     if (state.apps[n] !== items) return; // you changed this pick or unticked the app meanwhile
     state.results[n] = r;
-    if (r.bill && !r.error) saveFee(n, r.bill);
+    if (r.bill && !r.error) { saveFee(n, r.bill); saveOffers(n, 'cart', r.offers, r.stack); }
     console.log(`  ${n.padEnd(17)} ${r.error ? '✗ ' + r.error : `✓ items ₹${r.bill.items} + fees ₹${r.bill.fees}, ${r.offers.length} offers`}`);
   };
   const readPromos = async n => { // the cashback banners on its home page, once
     const p = PLATFORMS.find(x => x.name === n);
-    if (!p.viaExtension && !state.promos[n]) state.promos[n] = await readBanners(context, p).catch(() => []);
+    if (!p.viaExtension && !state.promos[n]) { state.promos[n] = await readBanners(context, p).catch(() => []); saveOffers(n, 'home page', state.promos[n]); }
   };
   const busy = new Map();
   do {
@@ -1762,7 +1794,7 @@ async function ui() {
 <div id="picked"></div>
 <div class="field"><input id="q" placeholder="e.g. amul taaza milk 1 l, haldi 200 gm, eggs" autocomplete="off" autofocus><div id="list"></div></div>
 <button id="go">Search</button><div id="msg"></div>
-<p class="help">Separate several items with commas. For more than one of something press + above the box, or type x3 after it. Suggestions come from products found in your past searches; ↑ ↓ to move, Enter or click to pick.</p>
+<p class="help">Separate several items with commas. For more than one of something press + above the box, or type x3 after it; − takes one off, and the last one removes the item. Suggestions come from products found in your past searches; ↑ ↓ to move, Enter or click to pick.</p>
 <div class="recent" id="recent"></div>
 <details class="wallet" id="wallet"><summary>💳 My cards & offers</summary>
 <p class="help" style="margin-top:6px">Results show the price on each app after the best offer and card. Card % is the card's own cashback/rewards; "extra on" is a higher rate on one app.</p>
@@ -1807,12 +1839,20 @@ const split = t => { const m = t.trim().match(/^(.*\\S)\\s+[x×]\\s*(\\d{1,2})$/
 // Each item in the box, with − and + for how many you want. The text in the box stays the list that is searched.
 const picked = document.getElementById('picked');
 function drawPicked() {
-  picked.innerHTML = parts().map((t, i) => { const [name, n] = split(t); return name ? '<div>' + esc(name) + ' <button data-i="' + i + '" data-by="-1" aria-label="One less">−</button><b>' + n + '</b><button data-i="' + i + '" data-by="1" aria-label="One more">+</button></div>' : ''; }).join('');
+  picked.innerHTML = parts().map((t, i) => { const [name, n] = split(t); return name ? '<div>' + esc(name) + ' <button data-i="' + i + '" data-by="-1" title="' + (n > 1 ? 'One less' : 'Remove') + '" aria-label="' + (n > 1 ? 'One less' : 'Remove') + '">−</button><b>' + n + '</b><button data-i="' + i + '" data-by="1" aria-label="One more">+</button></div>' : ''; }).join('');
 }
 picked.addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
-  const all = parts(), [name, n] = split(all[b.dataset.i]), now = Math.min(20, Math.max(1, n + +b.dataset.by));
+  const all = parts(), [name, n] = split(all[b.dataset.i]), now = Math.min(20, n + +b.dataset.by);
+  if (!now) { // the last one: off the list
+    all.splice(b.dataset.i, 1);
+    const left = all.map(t => t.trim()).filter(Boolean);
+    q.value = left.length ? left.join(', ') + ', ' : '';
+    list.innerHTML = ''; shown = []; on = -1;
+    drawPicked(); q.focus();
+    return;
+  }
   all[b.dataset.i] = (+b.dataset.i ? ' ' : '') + name + (now > 1 ? ' x' + now : '');
   q.value = all.join(','); drawPicked();
 });
