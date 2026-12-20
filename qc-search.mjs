@@ -531,6 +531,8 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .list div{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #0001} .list div span{flex:1;font-size:15px} .list div b{min-width:18px;text-align:center}
   .list input{flex:1;font-size:15px;padding:8px 10px;border:1px solid #d6c27a;border-radius:8px;min-width:0} .list button{font:inherit;font-size:13px;padding:5px 10px;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer} .list button:disabled,.list input:disabled{opacity:.45;cursor:default}
   .list button.go{background:#1a7f37;border-color:#1a7f37;color:#fff;font-weight:600} .list form{display:flex;gap:8px;margin-top:10px}
+  .mix{scroll-margin-top:80px} .mix select{width:100%;min-width:220px;font-size:13px;padding:6px;border:1px solid #d6c27a;border-radius:8px;background:#fff} .mix .basket td{white-space:normal} .mix .basket{margin-bottom:12px}
+  .mix button{font:inherit;font-size:13px;padding:7px 12px;margin:0 6px 10px 0;border:1px solid #ccc;border-radius:8px;background:#fff;cursor:pointer} .mix button.go{background:#1a7f37;border-color:#1a7f37;color:#fff;font-weight:600;font-size:15px} .mix button:disabled{opacity:.45;cursor:default}
   .deal details{font-size:12px;color:#777;line-height:1.5} .deal img{max-width:560px;width:100%;border-radius:8px}
 `;
 
@@ -551,6 +553,7 @@ function renderPage(items, cart = null, live = null) {
   const topBox = i => `<section class="top"><h2>🏷️ Top match on each app, cheapest first</h2><div id="top${i}"></div>
 <p class="help">Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p></section>`;
   const offersBox = `<section class="top offers"><h2>💰 What you'd actually pay</h2><div id="offers"></div></section>
+<section class="top mix" id="mix"><h2>🛒 Your final cart: choose any product from any app</h2><div id="mixpick"></div><div id="mixpay"></div></section>
 <section class="top deals"><h2>🎁 Offers for this cart</h2><div id="deals"></div></section>`;
   const listBox = cart ? `<section class="top list"><h2>📝 Your list</h2><div id="list" style="display:block;border:0;padding:0"></div>
 <form id="addform"><input id="additem" placeholder="Add an item, e.g. haldi 200 gm (commas for several, x2 for two)" autocomplete="off"><button class="go">+ Add</button></form><p class="help" id="listmsg"></p></section>` : '';
@@ -616,8 +619,10 @@ function choose(i, a, value) {
   if (value === 'auto') { localStorage.removeItem(KEY(it, app)); app.pick = app.auto; app.chosen = false; }
   else if (value === 'none') { localStorage.setItem(KEY(it, app), '__none'); app.pick = -1; app.chosen = true; }
   else { app.pick = +value; app.chosen = true; localStorage.setItem(KEY(it, app), app.products[app.pick].name); }
+  if (MIX[mixId(it)] && MIX[mixId(it)].app === app.name) setMix({ ...MIX, [mixId(it)]: { app: app.name, name: '' } }); // your final cart follows it
   render();
   if (ticked(app.name)) fillCart(app.name, jobOf(app.name)); // its cart holds the old pick
+  else refillSoon(); // your final cart may hold it
 }
 const picker = (i, a) => {
   const app = DATA[i].apps[a];
@@ -692,7 +697,7 @@ const colorOf = name => DATA.flatMap(it => it.apps).find(a => a.name === name).c
 const got = name => DATA.map(it => entry(it.apps.find(a => a.name === name) || {}));
 // You can tick every app that has a product in stock for each item; one that is not an exact match is marked as different.
 const inStock = e => e && e.p.status === 'available';
-const ticked = name => !!(LIVE && LIVE.apps && LIVE.apps[name]);
+const ticked = name => !!(LIVE && !LIVE.mix && LIVE.apps && LIVE.apps[name]); // LIVE.mix: the carts hold your final cart instead
 const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); // what decides an app's cart total
 const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
 const r2 = n => rs(Math.round(n * 100) / 100);
@@ -721,20 +726,126 @@ function payRows() {
     return { name, ...payBest(name, sum, 0, w, false), step: same && LIVE.running ? LIVE.step[name] || 'waiting' : 'not checked: the tool has stopped, so search again' };
   });
 }
+// ---- Your final cart: any product from any app for each item. It starts as the cheapest app, after fees; MIX holds what
+// you chose instead (by item: the app, and the product where it is not that app's own pick), for as long as this tab shows this
+// search. The picks under each item, remembered for later searches, stay as they are.
+const MIX_KEY = 'qcmix|' + (CART ? CART.token : location.pathname);
+let MIX = JSON.parse(sessionStorage.getItem(MIX_KEY) || '{}'), startApp = null, mixShown = '';
+const mixId = it => it.query.trim().toLowerCase();
+const entryAt = (i, name) => entry(DATA[i].apps.find(a => a.name === name) || {});
+const lowest = (i, names) => names.map(n => entryAt(i, n)).filter(ok).reduce((a, b) => (!a || b.p.price < a.p.price ? b : a), null);
+// The app with everything you asked for at the lowest cost: one whose cart was read goes before an estimate, and one known to
+// want a bigger order goes last.
+function cheapestNow() {
+  if (startApp && LIVE && LIVE.running) return startApp; // half-read carts would make it jump about
+  const under = r => !r.bill && r.items < Math.max(0, ...seenFees(r.name).map(f => f.minOrder || 0));
+  return startApp = payRows().filter(r => !r.why && !r.step && !r.short && !r.differs).sort((a, b) => !!b.bill - !!a.bill || under(a) - under(b) || !!a.noFee - !!b.noFee || a.net - b.net)[0] || null;
+}
+function chosenAt(i) {
+  const m = MIX[mixId(DATA[i])], app = m && DATA[i].apps.find(a => a.name === m.app);
+  if (!app || !m.name) return app ? entry(app) : null;
+  const p = app.products.find(x => x.name === m.name);
+  return p && { app, p, exact: true, mine: true };
+}
+// What is chosen for each item (null: nothing in stock matches it).
+function mixList() {
+  const mine = DATA.map((it, i) => { const e = chosenAt(i); return inStock(e) ? e : null; });
+  const using = [...new Set(mine.filter(Boolean).map(e => e.app.name))], start = using.length ? null : cheapestNow();
+  // an item you add later goes to an app you already use, if one has it: another app would mean another delivery fee
+  return mine.map((e, i) => { if (e) return e; const s = start && entryAt(i, start.name); return ok(s) ? s : lowest(i, using) || lowest(i, appNames); });
+}
+function mixJobs() {
+  const jobs = {};
+  mixList().forEach((e, i) => { if (e) (jobs[e.app.name] ??= []).push({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) }); });
+  return jobs;
+}
+const setMix = names => { MIX = names; sessionStorage.setItem(MIX_KEY, JSON.stringify(MIX)); };
+const mixNames = list => Object.fromEntries(list.flatMap((e, i) => (e ? [[mixId(DATA[i]), { app: e.app.name, name: e.mine ? e.p.name : '' }]] : [])));
+function pickMix(i, value) {
+  const [a, k] = value.split(':').map(Number), app = DATA[i].apps[a], own = app.pick === k && entry(app).exact;
+  setMix({ ...mixNames(mixList()), [mixId(DATA[i])]: { app: app.name, name: own ? '' : app.products[k].name } }); // the other items stay where they are now
+  render();
+  refillSoon();
+}
+function presetMix(kind) {
+  const split = kind === 'split' && splitOrder();
+  setMix(kind === 'each' ? mixNames(DATA.map((it, i) => lowest(i, appNames))) : split ? Object.fromEntries(split.parts.flatMap(x => x.items.map(y => [y.q.trim().toLowerCase(), { app: x.name, name: '' }]))) : {});
+  render();
+  refillSoon();
+  if (split) document.getElementById('mix').scrollIntoView({ behavior: 'smooth' });
+}
+function mixPicker() {
+  return '<div class="wrap"><table class="basket"><tr><th>Item</th><th>Product and app</th><th>Price</th></tr>' + mixList().map((e, i) => {
+    const it = DATA[i], low = lowest(i, appNames);
+    return '<tr><td>' + esc(it.query) + (it.count > 1 ? ' <b>× ' + it.count + '</b>' : '') + '</td><td><select aria-label="Product for ' + esc(it.query) + '" onchange="pickMix(' + i + ',this.value)">'
+      + (e ? '' : '<option selected disabled>Nothing in stock matches: choose a product</option>')
+      + it.apps.map((app, a) => !app.products.length ? '' : '<optgroup label="' + esc(app.name) + '">' + app.products.map((p, k) => '<option value="' + a + ':' + k + '"' + (e && e.app === app && e.p === p ? ' selected' : '') + (p.status !== 'available' ? ' disabled' : '') + '>'
+        + esc(app.name + ' · ' + rs(p.price) + ' · ' + p.name + (p.qty ? ' · ' + p.qty : '') + (p.status !== 'available' ? ' (out of stock)' : '')) + '</option>').join('') + '</optgroup>').join('') + '</select>'
+      + (e && !e.exact ? '<small class="na">⚠ not an exact match: ' + esc(e.p.note) + '</small>' : '') + '</td><td>' + (e ? r2(e.p.price * it.count) + (it.count > 1 ? '<small>' + it.count + ' × ' + rs(e.p.price) + '</small>' : '') : '—')
+      + (e && low && low.p.price < e.p.price ? '<small>' + esc(low.app.name) + ' has one for ' + rs(low.p.price) + '</small>' : '') + '</td></tr>';
+  }).join('') + '</table></div>';
+}
+// What each app's share costs: from its real cart once that holds exactly these items, until then with the fees seen before.
+function mixRows() {
+  const w = walletNow();
+  return Object.entries(mixJobs()).map(([name, job]) => {
+    const sum = Math.round(job.reduce((t, x) => t + x.price * x.count, 0) * 100) / 100;
+    const same = LIVE && LIVE.apps && cartOf(LIVE.apps[name]) === cartOf(job), live = same && LIVE.results[name];
+    if (live && live.bill && !live.error) return { name, job, ...payBest(name, live.bill.items, live.bill.fees, w, live.stack), bill: live.bill, minOrder: live.bill.minOrder, short: Math.max(0, live.bill.minOrder - live.bill.items) };
+    const seen = seenFees(name), near = seen.filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0], minOrder = Math.max(0, ...seen.map(f => f.minOrder || 0));
+    return { name, job, ...payBest(name, sum, near ? near.fees : 0, w, false), noFee: !near, minOrder, short: Math.max(0, minOrder - sum), err: live && live.error, step: LIVE && LIVE.mix && LIVE.running && !live ? LIVE.step[name] || 'waiting' : '' };
+  });
+}
+function mixPay() {
+  const rows = mixRows(), sum = f => rows.reduce((t, r) => t + f(r), 0), missing = DATA.length - sum(r => r.job.length);
+  const mixing = LIVE && LIVE.mix, running = LIVE && LIVE.running, gone = !CART || (LIVE && LIVE.gone), about = rows.some(r => !r.bill) ? 'about ' : '', noFee = rows.some(r => r.noFee);
+  const start = cheapestNow(), only = rows.length === 1 && rows[0], names = rows.map(r => r.name).join(' + '), net = sum(r => r.net);
+  const inCart = !running && LIVE && LIVE.settled && !LIVE.gone && rows.length && rows.every(r => r.bill) && !missing && (mixing ? !cartsDiffer() && !LIVE.keepNote : only && only.name === LIVE.keep && !LIVE.keepNote);
+  const gap = start && !start.noFee && !noFee && !missing && !(only && only.name === start.name) ? net - start.net : 0;
+  return '<button onclick="presetMix(\'app\')">Back to the cheapest app' + (start ? ' (' + esc(start.name) + ')' : '') + '</button>' + (DATA.length > 1 ? '<button onclick="presetMix(\'each\')">Lowest price for each item</button>' : '')
+    + (!rows.length ? '' : '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>' + rows.map(r =>
+      '<tr><td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> <b>' + esc(r.name) + '</b><small>' + r.job.map(x => esc(x.query) + (x.count > 1 ? ' × ' + x.count : '')).join(', ') + '</small>'
+      + (r.step ? '<small>⏳ ' + esc(r.step) + '</small>' : '') + (r.err ? '<small class="na">estimate: its cart could not be checked (' + esc(r.err) + ')</small>' : '') + (r.short ? '<small class="na">⚠ ' + r2(r.short) + ' below its ' + rs(r.minOrder) + ' minimum order</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
+      + (r.bill ? (r.fees ? r2(r.fees) : 'FREE') : r.noFee ? 'not known' : 'about ' + r2(r.fees)) + '</td><td>' + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>').join('<br>') || '—') + '</td><td>' + r2(r.now) + (r.card ? '<small>' + esc(r.card.name) + '</small>' : '') + '</td><td>'
+      + (r.back || r.promoBack ? r2(r.back + r.promoBack) : '—') + '</td><td><b>' + r2(r.net) + '</b></td></tr>').join('')
+      + '<tr class="total"><td>Total' + (rows.length > 1 ? ', ' + rows.length + ' apps' : '') + '</td><td>' + r2(sum(r => r.items)) + '</td><td>' + (noFee ? 'not all known' : about + r2(sum(r => r.fees))) + '</td><td>' + (sum(r => r.off) ? '−' + r2(sum(r => r.off)) : '—') + '</td><td>' + r2(sum(r => r.now)) + '</td><td>' + (sum(r => r.back + r.promoBack) ? r2(sum(r => r.back + r.promoBack)) : '—') + '</td><td class="win">' + r2(net) + '</td></tr></table></div>')
+    + (noFee ? '<p class="help">Some delivery fees are not known yet, so the real total will be higher. Put the items in the cart to see it.</p>' : '')
+    + (Math.abs(gap) >= 1 ? '<p class="help">' + (gap > 0 ? '⚠ ' + r2(gap) + ' more than' : '✅ ' + r2(-gap) + ' less than') + ' buying everything on ' + esc(start.name) + ' (' + (start.bill ? '' : 'about ') + r2(start.net) + ').</p>' : '')
+    + (missing ? '<p class="help">⚠ ' + missing + ' item' + (missing > 1 ? 's have' : ' has') + ' no product chosen, so ' + (missing > 1 ? 'they are' : 'it is') + ' left out.</p>' : '')
+    + (mixing && !running && LIVE.keepNote ? '<p class="help">⚠ ' + esc(LIVE.keepNote) + '</p>' : '')
+    + (gone || !rows.length ? '' : inCart ? '<p class="winner">✅ These items are in the cart on ' + esc(names) + '.</p>'
+      : '<button class="go" onclick="sendMix()"' + (running || searching ? ' disabled' : '') + '>🛒 ' + (running ? 'Working on the carts…' : 'Put these in the cart on ' + esc(names)) + '</button><p class="help">This empties ' + (rows.length > 1 ? 'those carts' : 'that cart') + ' first, then adds these items, reads the real fees and offers, and works out the total again. ' + (mixing ? 'Later changes here go to the carts by themselves.' : 'Items the tool put in other apps\' carts are taken out.') + '</p>');
+}
+function drawMix() {
+  const html = mixPicker();
+  if (html !== mixShown) document.getElementById('mixpick').innerHTML = mixShown = html; // so an open dropdown is left alone while a check runs
+  document.getElementById('mixpay').innerHTML = mixPay();
+}
+function sendMix() {
+  if (!CART) return;
+  setMix(mixNames(mixList())); // from here on these stay put, whichever app turns out cheapest
+  const apps = mixJobs(), old = (LIVE && LIVE.apps) || {};
+  if (!Object.keys(apps).length) return;
+  LIVE = { promos: {}, ...LIVE, mix: true, apps, step: { ...(LIVE && LIVE.step) }, results: { ...(LIVE && LIVE.results) } };
+  for (const n of Object.keys(apps)) if (cartOf(apps[n]) !== cartOf(old[n]) || (LIVE.results[n] || {}).error) { delete LIVE.results[n]; LIVE.step[n] = 'waiting'; }
+  tellTool({ mix: true, apps });
+}
+// Do the carts hold something else than the page now says?
+const cartsDiffer = () => { const want = LIVE.mix ? mixJobs() : null; return [...new Set(Object.keys(LIVE.apps).concat(Object.keys(want || {})))].some(n => cartOf(want ? want[n] : jobOf(n)) !== cartOf(LIVE.apps[n])); };
 function offersTable() {
   const all = payRows(), done = all.filter(r => r.bill).sort((a, b) => (a.short > 0) - (b.short > 0) || !!a.differs - !!b.differs || a.net - b.net);
   const guess = all.filter(r => r.guess).sort((a, b) => a.noFee - b.noFee || !!a.differs - !!b.differs || a.net - b.net); // fees not known: last, its cost is too low
-  const any = appNames.some(ticked), est = all.filter(r => r.est), waiting = all.filter(r => r.step), failed = all.filter(r => r.why);
-  const best = done.find(r => !r.short), running = LIVE && LIVE.running;
+  const mixing = LIVE && LIVE.mix, any = appNames.some(ticked), est = all.filter(r => r.est), waiting = all.filter(r => r.step), failed = all.filter(r => r.why);
+  const best = mixing ? null : done.find(r => !r.short), running = LIVE && LIVE.running;
   const redo = running && (LIVE.settled || LIVE.read), busy = waiting.map(r => r.name).join(', ');
   // everything is read and tidied: flashes a few times, then stays. Not in a saved page, whose carts may have changed since.
-  const finished = any && CART && LIVE.settled && !running && !LIVE.gone && !searching;
-  readyOn = !finished ? null : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
-  const ready = !finished ? '' : best && LIVE.keep === best.name && !LIVE.keepNote ? '<div class="ready">✅ Ready to order on ' + esc(best.name) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
-  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
-    + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one.</small></p>';
+  const finished = (any || mixing) && CART && LIVE.settled && !running && !LIVE.gone && !searching;
+  readyOn = !finished ? null : mixing ? (LIVE.keepNote ? '' : Object.keys(LIVE.apps).join(' + ')) : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
+  const ready = !finished ? '' : readyOn ? '<div class="ready">✅ Ready to order on ' + esc(readyOn) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
+  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 Tick “Add to cart” on the app you want.' + (guess[0] ? ' Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '.' : '')
+    + '<small>Nothing is added until you tick. The tool then empties that app\'s cart, adds your items and reads the real fees and offers. Tick several to compare them: your items stay only in the cheapest one. To buy from more than one app, use <a href="#mix">Your final cart</a> below.</small></p>';
   const head = (LIVE && LIVE.gone ? '<p class="help">The tool has stopped (it waits 30 minutes after a search). Search again to fill a cart.</p>' : '') + invite + ready
-    + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart, now the cheapest.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
+    + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart' + (mixing ? '.' : ', now the cheapest.') : mixing ? 'Filling your final cart and reading the delivery fees and offers.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
     + (best ? '<p class="winner">' + (redo && !LIVE.read ? 'Cheapest so far: <b>' : done.length > 1 ? '✅ Cheapest of the ' + done.length + ' you ticked: <b>' : '✅ <b>') + esc(best.name) + '</b>, effectively <b>' + r2(best.net) + '</b>' + (best.card ? ', paying with ' + esc(best.card.name) : '') + '.<small>'
       + (redo ? '' : (LIVE.keep === best.name && !LIVE.gone ? 'Your items are waiting in its cart' + (LIVE.keepNote || done.length < 2 ? '. ' : '; the tool took them back out of the other apps. ') + 'Check the cart and pay there yourself. ' : '') + esc(LIVE.keepNote || '')) + '</small></p>' : '')
     + (best && best.differs && !running ? '<p class="help">⚠ ' + esc(best.name) + ' does not have every item exactly as you asked: ' + esc(best.differs) + '.</p>' : '')
@@ -747,7 +858,7 @@ function offersTable() {
     + (r.next ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + '<small>' + r.rate + '% back</small>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
     + (r.back || r.promoBack ? r2(r.back + r.promoBack) + '<small>' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '</small>' : '—')
     + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
-  return head + biggerBox(best, done) + splitBox(best) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>'
+  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr><th>App</th><th>Items</th><th>Delivery & fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback later</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
     + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
@@ -756,7 +867,7 @@ function offersTable() {
 }
 // App-wide cashback and the card offers you can use, each with how far this cart is from it.
 function dealsBox() {
-  const w = walletNow(), rows = payRows();
+  const w = walletNow(), rows = LIVE && LIVE.mix ? mixRows() : payRows();
   const groups = appNames.map(name => {
     const r = rows.find(x => x.name === name) || {}, items = r.items ?? r.sum;
     const list = w.offers.filter(o => (o.app === name || o.app === 'Any') && w.cards.concat([null]).some(c => fits(c, o))).sort((a, b) => !!b.promo - !!a.promo || a.min - b.min)
@@ -832,7 +943,7 @@ function splitBox(best) {
   return '<div class="split">🔀 <b>' + (best ? 'Cheaper from two apps: about ' + r2(s.net) + ', saving ' + r2(best.net - s.net) : 'No single app has everything. Cheapest from two apps: about ' + r2(s.net)) + '</b>'
     + s.parts.map(x => '<div><span class="dot" style="display:inline-block;background:' + colorOf(x.name) + '"></span> <b>' + esc(x.name) + '</b>, ' + r2(x.r.net) + ': ' + x.items.map(i => '<a href="' + esc(i.p.link) + '" target="_blank">' + esc(i.q) + '</a> ' + (i.count > 1 ? i.count + ' × ' : '') + rs(i.p.price)).join(', ')
       + '<small>' + r2(x.r.items) + ' + ' + (x.r.fees ? r2(x.r.fees) + ' fees' : 'no fees') + (x.r.off ? ' − ' + r2(x.r.off) + ' offer' : '') + (x.r.back + x.r.promoBack ? ' − ' + r2(x.r.back + x.r.promoBack) + ' cashback' : '') + (x.r.card ? ', paying with ' + esc(x.r.card.name) : '') + '</small></div>').join('')
-    + '<small>Fees are estimated from carts the tool has seen before. ' + (best ? 'Your full list is in the ' + esc(best.name) + ' cart, so to split it, take these items out there and add them on the other app yourself.' : 'Add these yourself.') + '</small></div>';
+    + '<small>Fees are estimated from carts the tool has seen before. <button class="use" style="margin:0;font-size:12px" onclick="presetMix(\'split\')">Choose this in Your final cart</button></small></div>';
 }
 // "Add ₹40 more and pay less": where a slightly bigger cart costs less in all than the cheapest one does now. It only goes
 // by what today's bill says about free delivery and the minimum order, and by the offers' own minimums: fees change with
@@ -913,11 +1024,12 @@ async function setCount(it, n) {
   it.count = n;
   render();
   try { CART.version = (await ask('/list', { list: DATA.map(listText).join(', ') })).version; } catch { listMsg('The tool has stopped, so only the totals on this page changed.'); return; }
-  clearTimeout(refill);
-  refill = setTimeout(refillCarts, 1200); // after your last press
+  refillSoon();
 }
+function refillSoon() { clearTimeout(refill); refill = setTimeout(refillCarts, 1200); } // after your last press
 // Fills the ticked carts that no longer hold what the list says.
 function refillCarts() {
+  if (LIVE && LIVE.mix) { if (cartsDiffer()) sendMix(); return; }
   for (const [name, items] of Object.entries((LIVE && LIVE.apps) || {})) if (cartOf(jobOf(name)) !== cartOf(items)) fillCart(name, jobOf(name));
 }
 function saveEdit() {
@@ -965,15 +1077,19 @@ document.getElementById('offers').addEventListener('change', e => {
 // You ticked an app, or changed its pick while ticked: fill its cart with these items. No items = unticked: take them out.
 async function fillCart(name, items) {
   if (!CART) return;
-  const n = ++sent;
   LIVE = LIVE || { step: {}, results: {}, promos: {} };
-  LIVE.apps = { ...LIVE.apps };
+  LIVE.apps = LIVE.mix ? {} : { ...LIVE.apps };
+  LIVE.mix = false;
   if (items.length) LIVE.apps[name] = items; else delete LIVE.apps[name];
   delete LIVE.results[name];
   LIVE.step[name] = 'waiting';
+  tellTool({ apps: { [name]: items } });
+}
+async function tellTool(job) {
+  const n = ++sent;
   LIVE.running = true; // at once, so the page doesn't say it is ready while the tool hears about it
   renderPay();
-  try { const s = await ask('/compare', { apps: { [name]: items } }); if (n === sent) LIVE = s; } catch { LIVE.running = false; LIVE.gone = true; }
+  try { const s = await ask('/compare', job); if (n === sent) LIVE = s; } catch { LIVE.running = false; LIVE.gone = true; }
   renderPay();
   watch();
 }
@@ -1001,13 +1117,13 @@ function drawBar() {
   if (LIVE && LIVE.running) {
     const apps = Object.keys(LIVE.apps || {}), left = apps.filter(n => !LIVE.results[n]);
     return setBar('busy', left.length ? 95 * apps.reduce((t, n) => t + stepShare(n), 0) / apps.length : 97,
-      left.length ? 'Filling the cart on ' + left.join(', ') + '. Leave the other Chrome window alone.' : LIVE.moving ? 'Putting your items in ' + LIVE.moving + "'s cart, the cheapest." : 'Tidying up the carts.');
+      left.length ? 'Filling the cart on ' + left.join(', ') + '. Leave the other Chrome window alone.' : LIVE.moving ? 'Putting your items in ' + LIVE.moving + "'s cart" + (LIVE.mix ? '.' : ', the cheapest.') : 'Tidying up the carts.');
   }
   // you changed a quantity: the cart follows in a moment
-  if (readyOn !== null && Object.entries(LIVE.apps).some(([n, items]) => cartOf(jobOf(n)) !== cartOf(items))) return setBar('busy', 3, 'Updating the cart.');
+  if (readyOn !== null && cartsDiffer()) return setBar('busy', 3, 'Updating the cart.');
   if (readyOn) return setBar('ready', 100, 'Your items are in the cart on ' + readyOn + '. Check it and pay there.');
   if (readyOn === '') return setBar('check', 100, 'The cart checks have finished. Read the notes below before you order.');
-  setBar('ready', 100, 'Prices are in. Tick “Add to cart” on the app you want, or change your list.');
+  setBar('ready', 100, 'Prices are in. Tick “Add to cart” on the app you want, or choose products in Your final cart.');
 }
 // With nothing to do the tool stops after a while; a page left open must not go on saying it is ready.
 if (CART) setInterval(async () => {
@@ -1024,13 +1140,22 @@ function render() {
 // Only what the cart checks change, so an open product dropdown is left alone while a check runs.
 function renderPay() {
   document.getElementById('offers').innerHTML = offersTable();
+  drawMix();
   const open = [...document.querySelectorAll('#deals details')].map(d => d.open);
   document.getElementById('deals').innerHTML = dealsBox();
   document.querySelectorAll('#deals details').forEach((d, i) => { d.open = !!open[i]; });
   drawBar();
 }
 render();
-const resume = s => { LIVE = s; render(); };
+const resume = s => {
+  LIVE = s;
+  // another tab, or a saved page: the choices are in what the carts were filled with
+  if (s.mix) for (const [name, items] of Object.entries(s.apps)) for (const x of items) {
+    const it = DATA.find(d => d.query === x.query), e = it && entryAt(DATA.indexOf(it), name);
+    if (it && !MIX[mixId(it)]) MIX[mixId(it)] = { app: name, name: e && e.p.name === x.name && e.exact ? '' : x.name };
+  }
+  render();
+};
 if (LIVE_DONE) resume(LIVE_DONE);
 // a reload picks up the carts already ticked, and fills them again if the list has changed
 else if (CART) ask('/state').then(s => {
@@ -1356,17 +1481,17 @@ async function compareCarts(state, work) {
   } while (work.todo.size || work.again); // again: you unticked an app, or marked an offer as used, meanwhile
   await browser.close().catch(() => {}); // detach only; the Chrome window stays open for you to pay
 
-  // Leaves the items only in the cheapest app's cart.
+  // Leaves the items only in the cheapest app's cart, or each app's share in its own cart if you chose the apps yourself.
   async function settle() {
     work.again = false;
-    const { apps, results } = state, best = cheapestApp(state), keep = best?.n;
+    const { apps, results, mix } = state, best = mix ? null : cheapestApp(state), keeps = mix ? Object.keys(apps) : best ? [best.n] : [];
     const left = [], notes = [];
-    if (keep && !work.filled.has(keep)) { // its items were taken out when another app was cheaper: put them back
+    for (const keep of keeps) if (!work.filled.has(keep)) { // its items were taken out when another app was cheaper: put them back
       state.moving = keep;
       const r = await fill(keep, apps[keep], () => {}).catch(e => ({ error: e.message }));
       if (r.error) notes.push(`Could not put your items back in ${keep}'s cart: add them there yourself.`);
     }
-    await Promise.all([...work.filled].filter(n => n !== keep).map(async n => {
+    await Promise.all([...work.filled].filter(n => !keeps.includes(n)).map(async n => {
       delete work.holds[n];
       const emptied = n === 'Instamart'
         ? /extension did not answer/.test(results[n]?.error || '') || !(await instamartCart(null, () => {}).catch(() => ({ error: 'x' }))).error
@@ -1374,16 +1499,21 @@ async function compareCarts(state, work) {
       if (emptied) work.filled.delete(n); else left.push(n);
       if (pages[n]) { await pages[n].close().catch(() => {}); delete pages[n]; }
     }));
-    if (keep === 'Instamart') { const bridge = startBridge(); await bridge.open(INSTAMART_CART, true); bridge.close(); }
-    else if (keep) await pageFor(keep).then(p => showCart(p, keep)).catch(() => {});
+    if (mix) for (const n of keeps) {
+      const r = results[n], min = r?.bill?.minOrder || 0;
+      if (r?.error) notes.push(`${n}: ${r.error}. Check that cart yourself.`);
+      else if (r?.bill && r.bill.items < min) notes.push(`${n} takes orders from ₹${min}, and your cart there is ₹${r.bill.items}.`);
+    }
+    for (const keep of keeps) if (keep === 'Instamart') { const bridge = startBridge(); await bridge.open(INSTAMART_CART, true); bridge.close(); }
+    else await pageFor(keep).then(p => showCart(p, keep)).catch(() => {});
     if (left.length) notes.push(`Could not take the items back out of: ${left.join(', ')}. Please empty ${left.length > 1 ? 'those carts' : 'that cart'} yourself.`);
     state.moving = null;
-    state.keep = keep || null;
+    state.keep = best?.n || null;
     state.keepNote = notes.join(' ');
     state.settled = true;
-    if (!work.again && Object.keys(apps).length) notify(keep && !notes.length ? `✅ Ready to order on ${keep}` : 'The cart checks are finished', keep && !notes.length
-      ? `Effectively ₹${Math.round(best.net * 100) / 100}. Your items are in the cart: check it and pay there.` : 'Read the notes on the results page before you order.');
-    console.log(keep ? `\nCheapest: ${keep}. Your items are in its cart.` : '\nNo app holds your items.', state.keepNote);
+    if (!work.again && Object.keys(apps).length) notify(keeps.length && !notes.length ? `✅ Ready to order on ${keeps.join(' + ')}` : 'The cart checks are finished', keeps.length && !notes.length
+      ? `${best ? `Effectively ₹${Math.round(best.net * 100) / 100}. ` : ''}Your items are in the cart: check it and pay there.` : 'Read the notes on the results page before you order.');
+    console.log(keeps.length ? `\n${mix ? 'Your choice' : 'Cheapest'}: ${keeps.join(', ')}. Your items are in the cart there.` : '\nNo app holds your items.', state.keepNote);
   }
 }
 
@@ -1423,7 +1553,11 @@ async function resultsServer(token) {
       }
       if (req.url === '/compare') {
         state.apps ??= {};
-        for (const [n, items] of Object.entries(job.apps || {})) {
+        // job.mix: the apps you chose for each item, all of them, and each keeps its own. Going to or from that replaces what was ticked.
+        const before = job.mix || state.mix ? Object.fromEntries(Object.keys(state.apps).map(n => [n, []])) : {};
+        if (!!job.mix !== !!state.mix && state.running) work.again = true;
+        state.mix = !!job.mix;
+        for (const [n, items] of Object.entries({ ...before, ...job.apps })) {
           if (!PLATFORMS.some(p => p.name === n) || !Array.isArray(items)) continue;
           const same = state.results[n] && !state.results[n].error && cartOf(items) === cartOf(state.apps[n]);
           if (items.length) state.apps[n] = items; else delete state.apps[n];
@@ -1444,7 +1578,7 @@ async function resultsServer(token) {
         if (job.used) used[job.key] = dayOf(Date.now()); else delete used[job.key];
         saveWallet({ ...wallet, used });
         // the cheapest app may be another one now: then the items move to its cart
-        if (state.running) work.again = true; else if (state.settled && (cheapestApp(state)?.n || null) !== state.keep) check();
+        if (state.running) work.again = true; else if (state.settled && !state.mix && (cheapestApp(state)?.n || null) !== state.keep) check();
       }
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(state));

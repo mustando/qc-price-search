@@ -29,6 +29,8 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
   edited items are searched; in a cart you ticked, only the items you added, removed or changed are touched.
 - Tick **Add to cart** on the apps you want. The tool **empties that app's cart first**, adds your items and reads the real
   delivery fees and offers. Tick several and your items stay only in the cheapest one.
+- **Your final cart** starts as the cheapest app. Choose any product from any app for each item and the total, with fees and
+  offers, is worked out again. One button then puts each app's share in its cart, and later changes there follow by themselves.
 - It never places an order or pays. You check the cart and pay in the app yourself.
 
 ## Updates
