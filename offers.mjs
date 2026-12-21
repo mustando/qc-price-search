@@ -136,9 +136,11 @@ export function cartCashback(text, app, items) {
 
 // ---------- Banner pictures ("₹50 cashback above ₹499") ----------
 const CACHE = resolve(import.meta.dirname, 'banner-cache.json'); // a picture never changes, so each is read once
-const CACHE_V = 3; // raised when the reading improves, so that pictures read wrongly before are read again
+const CACHE_V = 4; // raised when the reading improves, so that pictures read wrongly before are read again
 const loadCache = () => { try { const c = JSON.parse(readFileSync(CACHE, 'utf8')); return c.v === CACHE_V ? c : {}; } catch { return {}; } };
 const OCR = resolve(import.meta.dirname, 'ocr.ps1');
+const READS = resolve(import.meta.dirname, 'banner-reads.json');
+const readReads = () => { try { return JSON.parse(readFileSync(READS, 'utf8')); } catch { return {}; } };
 
 // pictures: { name: dataUrl } -> { name: lines }
 async function readText(pictures) {
@@ -151,8 +153,11 @@ async function readText(pictures) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-// OCR sees "₹" as "*", "?", "e", "f"... : turn that back into "₹" when a number follows.
-const rupees = t => t.replace(/(^|[\s(])[*?ef€£¥R:=]{1,2}\s?(?=\d)/g, '$1₹');
+// OCR sees "₹" as "*", "?", "#", "e", "f"... : turn that back into "₹" when a number follows. Before that, letters read in place
+// of digits inside an amount ("5O", "SO", "4g9"): the big round digits on Amazon's coins come out as letters on some PCs.
+const DIGIT = { o: '0', O: '0', D: '0', Q: '0', S: '5', s: '5', l: '1', I: '1', '|': '1', g: '9', B: '8', Z: '2', z: '2' };
+const digits = t => t.replace(/(^|[\s₹*#(])([\doODQSslI|gBZz]{2,5})(?=$|[\s.,)]|off|\b)/g, (m, a, w) => (/\d/.test(w) && !/^[a-z]+$/i.test(w) ? a + w.replace(/[^\d]/g, c => DIGIT[c]) : m));
+const rupees = t => digits(t).replace(/(^|[\s(])[*?#ef€£¥R:=]{1,2}\s?(?=\d)/g, '$1₹');
 // One reading of an amount: { n, sure }. Not sure = no ₹ was seen, so its first digit may be the ₹ itself ("₹499" read as "7499").
 const amountIn = t => { const s = rupees(t).replace(/,/g, ''), m = s.match(/^[^\da-z]*(\d{2,5})[^\da-z%]*$/i); return m ? { n: +m[1], sure: /[₹*]/.test(s) } : null; };
 const noSign = n => +String(n).slice(1);
@@ -230,7 +235,7 @@ export async function readBanners(context, p) {
       return r.width >= 250 && r.width > r.height * 1.25 && r.top + scrollY < 3500;
     }).map(i => i.currentSrc || i.src).filter(s => s.startsWith('http')))].slice(0, 14));
     await page.goto('about:blank');
-    const fresh = found.filter(src => !cache[src]);
+    const fresh = found.filter(src => !cache[src]), logs = {};
     const urls = {};
     for (const [n, src] of fresh.entries()) {
       const r = await context.request.get(src, { timeout: 15000 }).catch(() => null);
@@ -239,7 +244,7 @@ export async function readBanners(context, p) {
     // Each picture at three sizes; different sizes miss different numbers.
     const draw = (jobs) => page.evaluate(async jobs => {
       const out = {};
-      for (const { key, url, scale, crop } of jobs) {
+      for (const { key, url, scale, crop, sharp } of jobs) {
         const img = new Image(); img.src = url;
         try { await img.decode(); } catch { continue; }
         const c = document.createElement('canvas'), g = c.getContext('2d');
@@ -248,7 +253,7 @@ export async function readBanners(context, p) {
           g.font = `bold ${px}px Arial`; const lead = g.measureText('Save').width + 20;
           c.width = lead + w + px * 2.2; c.height = h + 40;
           g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.fillStyle = '#000'; g.font = `bold ${px}px Arial`;
-          g.fillText('Save', 10, h * .8 + 20); g.drawImage(img, crop.x, crop.y, crop.w, crop.h, lead, 20, w, h); g.fillText('off', lead + w + 8, h * .8 + 20);
+          g.fillText('Save', 10, h * .8 + 20); if (sharp) g.filter = 'grayscale(1) contrast(4)'; g.drawImage(img, crop.x, crop.y, crop.w, crop.h, lead, 20, w, h); g.filter = 'none'; g.fillText('off', lead + w + 8, h * .8 + 20);
         } else { c.width = img.width * scale; c.height = img.height * scale; g.drawImage(img, 0, 0, c.width, c.height); }
         out[key] = c.toDataURL('image/png');
       }
@@ -260,6 +265,9 @@ export async function readBanners(context, p) {
     for (const [n, url] of Object.entries(urls)) {
       const reads = SCALES.map((scale, s) => (read[`${n}_${s}`] || []).map(l => ({ t: rupees(l.t), x: l.x / scale, y: l.y / scale, w: l.w / scale, h: l.h / scale })));
       const whole = reads.flat().map(l => l.t).join(' ');
+      // what was read, kept in banner-reads.json so that a misreading on another PC can be looked at
+      const log = reads.map((ls, s) => [SCALES[s], ls.map(l => l.t).join(' | ')]);
+      logs[fresh[n]] = log;
       const offers = [];
       const add = o => { if (o && !offers.some(x => x.bank === o.bank && x.min === o.min && x.value === o.value)) offers.push({ ...o, img: fresh[n] }); };
       // Coins: "₹50 above ₹499", possibly several side by side
@@ -270,8 +278,9 @@ export async function readBanners(context, p) {
           if (s) { s.values.push(t.value); s.mins.push(t.min); } else spots.push({ box: t.box, minBox: t.minBox, values: [t.value], mins: [t.min] });
         }
         // an amount not read, or perhaps with its ₹ read as a 7: crop just that part and try again
-        const lookAgain = async (url, crop) => Object.values(await readText(await draw([.4, .5, .6, .75, .85, 1].map((scale, k) => ({ key: `c${k}`, url, scale, crop })))))
-          .map(ls => rupees(ls.map(l => l.t).join(' ')).replace(/,/g, '').match(/([₹*]?)\s*(?<!\d)(\d{2,5})\D*off/i)).map(m => m && { n: +m[2], sure: !!m[1] });
+        const lookAgain = async (url, crop) => Object.entries(await readText(await draw([.4, .5, .6, .75, .85, 1].flatMap((scale, k) => [false, true].map(sharp => ({ key: `c${k}${sharp ? 's' : ''}`, url, scale, crop, sharp }))))))
+          .map(([k, ls]) => { // the tool wrote "Save" and "off" around the amount, so what is between them is the amount even when read as letters ("SO")
+          const t = rupees(ls.map(l => l.t).join(' ').replace(/(save\s+[^\d\s]?)([oODQSslI|gBZz]{2,5})(?=[.,]?\s*off)/i, (m, a, w) => a + w.replace(/./g, c => DIGIT[c]))).replace(/,/g, ''); log.push([k, t]); return t.match(/([₹*]?)\s*(?<!\d)(\d{2,5})\D*off/i); }).map(m => m && { n: +m[2], sure: !!m[1] });
         for (const s of spots) {
           const b = s.box, m = s.minBox;
           if (unsettled(s.values)) s.values.push(...await lookAgain(url, { x: Math.max(0, b.x - b.w * .35), y: Math.max(0, b.y - b.h * 2.9), w: b.w * 1.7, h: b.h * 2.7 }));
@@ -298,6 +307,7 @@ export async function readBanners(context, p) {
     const add = Object.fromEntries(fresh.map(src => [src, cache[src]]).filter(([, v]) => v));
     if (found.length) add['home ' + p.name] = { at: Date.now(), pictures: found };
     writeFileSync(CACHE, JSON.stringify({ ...loadCache(), ...add, v: CACHE_V }, null, 1));
+    if (Object.keys(logs).length) writeFileSync(READS, JSON.stringify({ ...readReads(), [p.name]: { at: new Date().toISOString(), pictures: Object.fromEntries(Object.entries(logs).map(([src, log]) => [src, { offers: (cache[src] || []).map(o => o.text), log }])) } }, null, 1));
     return found.flatMap(src => cache[src] || []);
   } finally { await page.close().catch(() => {}); }
 }

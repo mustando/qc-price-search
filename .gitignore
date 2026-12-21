@@ -8,5 +8,6 @@ wallet.json
 price-history.json
 fees-seen.json
 offers-seen.json
+banner-reads.json
 banner-cache.json
 .installed
