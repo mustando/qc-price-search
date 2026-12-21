@@ -3,10 +3,11 @@
 //   Search:      node qc-search.mjs "amul butter 500g"   (several: "amul butter 500g, haldi 200 gm")
 //   Several of one: node qc-search.mjs "amul milk 1 l x3"
 //   Search page: node qc-search.mjs --ui                 -> search box with suggestions, in Chrome
+//   Phone:       node qc-search.mjs --phone              -> the same pages for your phone, through Tailscale (Phone-Setup.ps1)
 import { chromium } from 'playwright';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -1119,7 +1120,7 @@ async function followSearch(reply) {
     }
     if (s.version !== CART.version) return location.reload();
     listMsg(s.searchError || '');
-  } catch { listMsg('The tool has stopped (it waits 30 minutes after a search). Click the desktop icon to search again.'); }
+  } catch { listMsg('The tool has stopped (it waits 30 minutes after a search). ' + AGAIN); }
   searching = null; editing = -1;
   render();
 }
@@ -1169,11 +1170,12 @@ if (CART) {
     else if (typed.length) listMsg('That is already on your list: press + for one more.');
   });
 }
+const AGAIN = window.PHONE ? 'Press “New search” to search again.' : 'Click the desktop icon to search again.';
 // This page is in your everyday Chrome, but you are signed in to the apps in the tool's own Chrome: open their pages there.
 // Instamart's stay here. If the tool has stopped, a link opens here as usual.
 document.addEventListener('click', e => {
   const a = e.target.closest('a[target=_blank]');
-  if (!a || !CART || (LIVE && LIVE.gone) || /(^|\.)swiggy\.com$/.test(a.hostname)) return;
+  if (!a || !CART || window.PHONE || (LIVE && LIVE.gone) || /(^|\.)swiggy\.com$/.test(a.hostname)) return; // on your phone: open it there
   e.preventDefault();
   ask('/open', { url: a.href }).catch(() => window.open(a.href));
 });
@@ -1220,7 +1222,7 @@ function stepShare(name) {
 }
 function drawBar() {
   if (!CART) return; // a saved page: nothing is going on behind it
-  if (LIVE && LIVE.gone) return setBar('stopped', 0, 'The tool has stopped. Click the desktop icon to search again.');
+  if (LIVE && LIVE.gone) return setBar('stopped', 0, 'The tool has stopped. ' + AGAIN);
   if (searching) return setBar('busy', searching.total ? Math.max(3, 100 * searching.done / searching.total) : 3, searching.waiting ? 'Finishing the cart check, then searching ' + (searching.apps ? searching.apps.join(', ') + ' again.' : 'your new items.') : searching.items ? 'Searching ' + whatFor(searching) + '.' : 'Updating your list.');
   if (LIVE && LIVE.running) {
     const apps = Object.keys(LIVE.apps || {}), left = apps.filter(n => !LIVE.results[n]);
@@ -1805,9 +1807,7 @@ function catalog() {
 // The search page: type items (commas between them), pick from suggestions, press Search.
 // Served on 127.0.0.1 only; a random token stops other web pages from starting searches.
 const UI_PORT = 9335;
-async function ui() {
-  const token = randomBytes(16).toString('hex');
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>${BAR_CSS}  #bar{margin:-48px -24px 32px}
+const searchPage = token => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>${BAR_CSS}  #bar{margin:-48px -24px 32px}
   body{font-family:system-ui,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:48px 24px}
   .box{max-width:760px;margin:auto} h1{margin:0 0 6px} .sub{color:#666;margin-bottom:20px}
   .field{position:relative} input{width:100%;box-sizing:border-box;font-size:18px;padding:14px 16px;border:2px solid #f0c330;border-radius:12px;outline:none}
@@ -1938,6 +1938,9 @@ async function go() {
 let started = false;
 setInterval(() => { if (!started) fetch('/alive').catch(() => { if (!started) setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }); }, 15000);
 </script></body></html>`;
+async function ui() {
+  const token = randomBytes(16).toString('hex');
+  const html = searchPage(token);
 
   const job = await new Promise(resolve => {
     const server = createServer((req, res) => {
@@ -1979,9 +1982,137 @@ setInterval(() => { if (!started) fetch('/alive').catch(() => { if (!started) se
   if (job) await search(job.query, job.show);
 }
 
+// ---- Your phone, through Tailscale. A helper started at sign-in (QC-Phone.ps1) serves the search page and the results on
+// 127.0.0.1:${PHONE_PORT} only; "tailscale serve" passes that on to your own devices, over HTTPS. Nothing is open to the
+// internet, and a PIN guards it as well. Searches run on this PC as usual; only the pages are shown on the phone.
+const PHONE_PORT = 9337, PHONE_FILE = resolve(import.meta.dirname, 'phone.json'), PHONE_LOG = resolve(import.meta.dirname, 'phone-search.log');
+const pinHash = (pin, salt) => scryptSync(String(pin), salt, 32).toString('hex');
+const sessionHash = c => createHash('sha256').update(c).digest('hex');
+// From Phone-Setup.ps1: the PIN comes in on stdin, so it is never on a command line. A new PIN signs out every phone.
+async function setPin() {
+  let pin = '';
+  for await (const c of process.stdin) pin += c;
+  pin = pin.trim();
+  if (!/^\d{4,8}$/.test(pin)) { console.log('The PIN must be 4 to 8 digits.'); process.exit(2); }
+  const salt = randomBytes(16).toString('hex');
+  writeFileSync(PHONE_FILE, JSON.stringify({ salt, pin: pinHash(pin, salt), sessions: [] }));
+  console.log('PIN saved.');
+}
+// What the phone gets on top of the PC's pages: a page that fits its screen, links that open there, and a way back to search.
+const PHONE_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1"><script>var PHONE = true;</script><style>
+  .phone-new{position:fixed;right:14px;bottom:14px;z-index:30;background:#1a7f37;color:#fff;font:600 15px system-ui,sans-serif;padding:11px 16px;border-radius:24px;text-decoration:none;box-shadow:0 4px 14px #0004}
+  @media (max-width:700px){
+    body{padding:10px !important;font-size:15px} h1{font-size:22px} .sub{display:block !important;margin:2px 0 10px !important;font-size:12px}
+    #bar{margin:-10px -10px 12px !important} .top{padding:10px 12px !important} .fold{padding:0 12px !important} .sum{display:block;margin:0 0 2px}
+    #list{grid-template-columns:1fr !important} #addform{gap:6px} #addform input{min-width:0}
+    .offers .basket tr:first-child:has(th){display:none}
+    .offers .basket tr:has(>td.tick){display:grid;grid-template-columns:30px 1fr 1fr auto;align-items:baseline;padding:8px 0;border-bottom:1px solid #eee}
+    .offers .basket tr:has(>td.tick)>td{border:0 !important;padding:1px 4px !important;text-align:left !important;white-space:normal !important}
+    .offers .basket td.tick{grid-area:1/1;align-self:center} .offers .basket td.tick+td{grid-area:1/2/2/4;font-size:16px} .offers .basket td.tick+td .dot{display:inline-block !important}
+    .offers .basket tr:has(>td.tick)>td:nth-child(9){grid-area:1/4;font-size:17px;text-align:right !important;border-radius:8px}
+    .offers .basket tr:has(>td.tick)>td:is(:nth-child(4),:nth-child(5),:nth-child(6),:nth-child(8)){font-size:12px;color:#555}
+    .offers .basket tr:has(>td.tick)>td:nth-child(4){grid-area:2/2} .offers .basket tr:has(>td.tick)>td:nth-child(8){grid-area:2/3/3/5}
+    .offers .basket tr:has(>td.tick)>td:nth-child(5){grid-area:3/2/4/5} .offers .basket tr:has(>td.tick)>td:nth-child(6){grid-area:4/2/5/5}
+    .offers .basket tr:has(>td.tick)>td:nth-child(4)::before{content:'Fees '} .offers .basket tr:has(>td.tick)>td:nth-child(5)::before{content:'Discount '}
+    .offers .basket tr:has(>td.tick)>td:nth-child(6)::before{content:'Pay with '} .offers .basket tr:has(>td.tick)>td:nth-child(8)::before{content:'Cashback '}
+    .offers .basket tr:has(>td.tick)>td:is(:nth-child(3),:nth-child(7)){display:none}
+    .offers .basket td small,.offers .basket td .na2{display:inline}
+    .parts{grid-template-columns:1fr !important} .items{grid-template-columns:1fr !important}
+    #mixpick tr:first-child:has(th){display:none} #mixpick tr:has(td){display:grid;grid-template-columns:1fr auto;padding:6px 0;border-bottom:1px solid #eee}
+    #mixpick td{border:0 !important;padding:2px 4px !important} #mixpick td:nth-child(2){grid-area:2/1/3/3} #mixpick select{width:100%;max-width:none}
+    #mixpay .basket{font-size:12px} #mixpay .basket :is(th,td):is(:nth-child(4),:nth-child(5),:nth-child(6)){display:none} #mixpay .basket :is(th,td){padding:5px 4px !important}
+    .apps{grid-auto-flow:row !important} .wallet table{font-size:12px}
+  }</style>`;
+const forPhone = h => h.replace('<head>', '<head>' + PHONE_HEAD);
+const pinPage = msg => forPhone(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title><style>
+  body{font-family:system-ui,sans-serif;background:#f5f5f7;margin:0;padding:40px 20px;text-align:center} form{max-width:320px;margin:auto;background:#fff;border-radius:14px;padding:24px;box-shadow:0 2px 10px #0001}
+  input{font-size:24px;letter-spacing:6px;text-align:center;width:100%;box-sizing:border-box;padding:10px;border:2px solid #f0c330;border-radius:10px}
+  button{margin-top:14px;width:100%;font-size:17px;font-weight:600;padding:12px;border:0;border-radius:10px;background:#1a7f37;color:#fff} p{color:#a00}</style></head>
+  <body><form method="post" action="/pin"><h2>🛒 Quick Commerce Search</h2><input name="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" autofocus>
+  <button>Open</button><p>${esc(msg)}</p></form></body></html>`);
+async function phone() {
+  const conf = () => readJson(PHONE_FILE, null);
+  if (!conf()) { console.log('No PIN yet: run Phone-Setup.ps1 first.'); process.exit(2); }
+  const token = randomBytes(16).toString('hex'), RESULTS = `http://127.0.0.1:${CART_PORT}`;
+  let child = null, wrong = 0, lockedUntil = 0;
+  const signedIn = req => { const c = (String(req.headers.cookie || '').match(/(?:^|;\s*)qcp=([a-f0-9]{64})(?:;|$)/) || [])[1]; return !!c && conf().sessions.includes(sessionHash(c)); };
+  const bodyOf = req => new Promise(r => { let b = ''; req.on('data', c => { if (b.length < 200000) b += c; }); req.on('end', () => r(b)); });
+  const send = (res, code, text = '', type = 'text/html; charset=utf-8') => { res.statusCode = code; res.setHeader('Content-Type', type); res.end(text); };
+  const results = (path, init) => fetch(RESULTS + path, { ...init, headers: { host: `127.0.0.1:${CART_PORT}` } }); // it answers only to this PC
+  // Starts a search here, without opening its page on the PC. Answers once the results page is up.
+  const start = query => new Promise(done => {
+    const p = spawn(process.execPath, [process.argv[1], '--phone-search', query], { cwd: import.meta.dirname, windowsHide: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = p;
+    const log = t => { try { writeFileSync(PHONE_LOG, t, { flag: 'a' }); } catch {} };
+    log(`\n=== ${new Date().toLocaleString()} ${query}\n`);
+    let up = false;
+    p.stdout.on('data', c => { const t = String(c); log(t); if (!up && t.includes('PHONE-RESULTS')) { up = true; done(true); } });
+    p.stderr.on('data', c => log(String(c)));
+    p.on('exit', () => { if (child === p) child = null; if (!up) done(false); });
+  });
+  const server = createServer(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Frame-Options', 'DENY');
+    const path = req.url.split('?')[0];
+    if (req.method === 'POST' && path === '/pin') {
+      if (Date.now() < lockedUntil) return send(res, 429, pinPage('Too many wrong PINs. Try again in 10 minutes.'));
+      const pin = new URLSearchParams(await bodyOf(req)).get('pin') || '', x = conf();
+      if (pinHash(pin, x.salt) !== x.pin) {
+        if (++wrong >= 5) { wrong = 0; lockedUntil = Date.now() + 10 * 60 * 1000; }
+        return send(res, 403, pinPage('Wrong PIN.'));
+      }
+      wrong = 0;
+      const c = randomBytes(32).toString('hex');
+      writeFileSync(PHONE_FILE, JSON.stringify({ ...x, sessions: [...x.sessions, sessionHash(c)].slice(-20) }));
+      res.setHeader('Set-Cookie', `qcp=${c}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${180 * 24 * 3600}`); // stays signed in for 6 months
+      res.statusCode = 303; res.setHeader('Location', '/');
+      return res.end();
+    }
+    if (!signedIn(req)) return req.method === 'GET' ? send(res, 200, pinPage('')) : send(res, 401);
+    if (req.method === 'GET' && path === '/alive') return send(res, 204);
+    if (req.method === 'GET' && path === '/') {
+      const live = await results('/', {}).then(r => r.ok, () => false);
+      return send(res, 200, forPhone(searchPage(token)
+        .replace('<div id="picked">', (live ? '<p style="margin:0 0 14px"><a href="/results" style="font-weight:600">Back to your latest results →</a></p>' : '') + '<div id="picked">')
+        .replaceAll('Close this tab and click the desktop icon again', 'Reload this page and try again')
+        .replaceAll('Click the desktop icon again.', 'The helper on your PC may have stopped: restart the PC or run QC-Phone.ps1 there.')));
+    }
+    if (req.method === 'GET' && path === '/results') {
+      const html = await results('/', {}).then(r => (r.ok ? r.text() : ''), () => '');
+      if (!html) return send(res, 200, forPhone(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Quick Commerce Search</title></head><body style="font-family:system-ui,sans-serif;padding:30px">
+        <p>No search is open: they close 30 minutes after the last change.</p><p><a href="/">🔍 Start a new search</a></p></body></html>`));
+      return send(res, 200, forPhone(html).replace('</body>', '<a class="phone-new" href="/">🔍 New search</a></body>'));
+    }
+    if (req.method !== 'POST') return send(res, 404);
+    const body = await bodyOf(req);
+    let data = {};
+    try { data = JSON.parse(body); } catch {}
+    if (path === '/search') {
+      if (data.token !== token || !String(data.query || '').trim()) return send(res, 403);
+      return (await start(String(data.query).slice(0, 4000))) ? send(res, 200, JSON.stringify({ url: '/results' }), 'application/json') : send(res, 500);
+    }
+    if (path === '/wallet') { // your cards & offers, as on the PC's search page
+      if (data.token !== token) return send(res, 403);
+      const w = { ...cleanWallet(data.wallet), used: loadWallet().used };
+      saveWallet(w);
+      return send(res, 200, JSON.stringify(w), 'application/json');
+    }
+    if (['/compare', '/state', '/used', '/list', '/retry'].includes(path)) { // the results page's own requests, passed on as they are
+      const r = await results(path, { method: 'POST', body }).catch(() => null);
+      return r ? send(res, r.status, await r.text(), 'application/json') : send(res, 502);
+    }
+    send(res, 404);
+  });
+  server.on('error', e => { console.log(e.code === 'EADDRINUSE' ? 'The phone helper is already running.' : e.message); process.exit(e.code === 'EADDRINUSE' ? 3 : 1); });
+  server.listen(PHONE_PORT, '127.0.0.1', () => console.log(`${new Date().toLocaleString()} Phone helper ready on 127.0.0.1:${PHONE_PORT}`));
+}
+
 const args = process.argv.slice(2);
 if (args[0] === '--setup') await setup();
 else if (args[0] === '--render') renderFromJson(args[1]);
 else if (args[0] === '--ui') await ui();
+else if (args[0] === '--phone') await phone();
+else if (args[0] === '--phone-pin') await setPin();
+else if (args[0] === '--phone-search') { for (const s of [process.stdout, process.stderr]) s.on('error', () => {}); await search(args.slice(1).join(' '), () => console.log('PHONE-RESULTS')); }
 else if (args.length) await search(args.join(' '));
 else console.log('Usage:\n  node qc-search.mjs --setup\n  node qc-search.mjs "amul butter 500g"\n  node qc-search.mjs "amul butter 500g, haldi 200 gm, eggs"');

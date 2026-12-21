@@ -9,5 +9,8 @@ price-history.json
 fees-seen.json
 offers-seen.json
 banner-reads.json
+phone.json
+phone.log
+phone-search.log
 banner-cache.json
 .installed

@@ -38,6 +38,20 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
   offers, is worked out again. One button then puts each app's share in its cart, and later changes there follow by themselves.
 - It never places an order or pays. You check the cart and pay in the app yourself.
 
+## On your phone
+
+Your PC still does the searching and fills the carts; your phone shows the pages, from anywhere, through
+[Tailscale](https://tailscale.com) (free for personal use). Only your own devices can reach it, and a PIN guards it too.
+
+1. Install Tailscale on the PC and on your phone, and sign in to both with the same account.
+2. On the PC, right-click `Phone-Setup.ps1` in the tool's folder and choose **Run with PowerShell**. Choose a PIN. The first
+   time, Tailscale may show a link to allow HTTPS: open it, allow it, and run `Phone-Setup.ps1` again.
+3. On your phone, with Tailscale on, open the address it shows (`https://<your-pc>.<name>.ts.net`), enter the PIN, and add it to
+   your home screen from Chrome's menu.
+
+The PC must be on and signed in (locked is fine) with Chrome open, because Instamart is read through it. Product links open on
+your phone. Run `Phone-Setup.ps1` again to change the PIN, which signs out every phone.
+
 ## Updates
 
 The desktop icon looks for a newer version each time it starts and installs it. If the Instamart extension changed too, it
@@ -51,7 +65,8 @@ None of it is sent anywhere by this tool or part of this repository.
 ## Uninstall
 
 Remove the extension in `chrome://extensions`, then delete the desktop icon, the `QC-Price-Search` folder and `.qc-chrome`
-(both in your user folder).
+(both in your user folder). If you set up the phone: delete **QC Price Search phone helper** from your Startup folder
+(`shell:startup`) and run `tailscale serve reset`.
 
 ---
 
