@@ -49,8 +49,25 @@ Your PC still does the searching and fills the carts; your phone shows the pages
 3. On your phone, with Tailscale on, open the address it shows (`https://<your-pc>.<name>.ts.net`), enter the PIN, and add it to
    your home screen from Chrome's menu.
 
-The PC must be on and signed in (locked is fine) with Chrome open, because Instamart is read through it. Product links open on
-your phone. Run `Phone-Setup.ps1` again to change the PIN, which signs out every phone.
+The PC must be on and signed in (locked is fine, asleep is not) with Chrome open, because Instamart is read through it.
+Product links open on your phone. Run `Phone-Setup.ps1` again to change the PIN, which signs out every phone.
+
+Each PC runs its own copy of the tool, and a phone reaches a PC only through Tailscale. Nothing is shared between PCs: not
+sign-ins, carts, cards, address or PIN.
+
+**A second PC of your own.** It updates itself, so `Phone-Setup.ps1` is already there. Install Tailscale on it with the same
+account, run `Phone-Setup.ps1` (its PIN can be different) and it gets its own address, named after that PC. Your phone can
+open either one; each searches with its own sign-ins and fills its own carts.
+
+**Someone else, on their own PC and phone.**
+
+1. Install the tool as in [Install](#install): the one-line command, the Instamart extension, and the first run where they set
+   their own area and address and sign in to each app. They add their own cards on the search page.
+2. Make their **own** Tailscale account (free), install Tailscale on their PC and phone, and sign in to both with it.
+3. Run `Phone-Setup.ps1` on their PC and choose their own PIN. They get an address on their own Tailscale network.
+
+Their phone reaches only their PC, and yours only yours. Don't add other people's devices to your Tailscale account: they
+could then reach your PC's page, with only the PIN in the way.
 
 ## Updates
 
