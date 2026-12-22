@@ -24,7 +24,7 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 
 - The bar at the top of every page says whether the tool is ready for you or still working, and how far it is.
 - Type one item, or several separated by commas. `x3` after an item means three of it.
-- The results page shows every app's price, cheapest first. Wrong product? Pick the right one in the dropdown under it.
+- The results page shows every app's price, cheapest first. Wrong product? Pick the right one with the button under it.
 - Change the list at the top of the results page: add, edit or remove items, or press − and + for how many. Only new or
   edited items are searched; in a cart you ticked, only the items you added, removed or changed are touched.
 - An app's page didn't load, or it found nothing? Open **Re-search in any app** under your list and press **Retry** next to it. Only that app is searched again.
@@ -37,6 +37,8 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 - **Your final cart** starts as the cheapest app. Choose any product from any app for each item and the total, with fees and
   offers, is worked out again. One button then puts each app's share in its cart, and later changes there follow by themselves.
 - It never places an order or pays. You check the cart and pay in the app yourself.
+- Done? Close the search or results page: the tool then closes its PowerShell window and its own Chrome window too. That
+  Chrome window stays open if the tool put your items in a cart there, or if you are on a checkout or payment page in it.
 
 ## On your phone
 

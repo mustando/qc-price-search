@@ -40,7 +40,13 @@ function Install-QC {
         $library = (& $state $Dir 'package-lock.json') -ne (& $state $new 'package-lock.json')
         $extension = (& $state $Dir 'chrome-extension') -ne (& $state $new 'chrome-extension')
         New-Item -ItemType Directory -Force $Dir | Out-Null
+        # The tool's own files are listed, so that the next update can delete the ones GitHub no longer has. Your settings,
+        # cards and sign-ins are never on that list, so they stay.
+        $files = Get-ChildItem $new -Recurse -File | ForEach-Object { $_.FullName.Substring($new.Length + 1) }
+        $list = "$Dir\.installed-files"
+        if (Test-Path $list) { Get-Content $list | Where-Object { $_ -and $files -notcontains $_ } | ForEach-Object { Remove-Item -LiteralPath (Join-Path $Dir $_) -Force -ErrorAction SilentlyContinue } }
         Copy-Item "$new\*" $Dir -Recurse -Force
+        Set-Content $list $files -Encoding utf8
     } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
     if ($library -or -not (Test-Path "$Dir\node_modules\playwright")) {

@@ -4,8 +4,13 @@ function fits(card, o) {
   return (!o.bank || (!!card && card.name.toLowerCase().includes(o.bank.toLowerCase())))
     && (!o.cardType || (!!card && (card.type || 'credit') === o.cardType));
 }
-// Names an offer in wallet.used, the one-time offers you have already used.
-function offerKey(o) { return [o.app, o.bank, o.cardType, o.kind, o.value, o.max].join('|'); }
+// Names an offer in wallet.used, the one-time offers you have already used. Its minimum is part of the name, so offers that
+// differ only there are told apart. A mark made before that (the name without its last part) still counts.
+function offerKey(o) { return [o.app, o.bank, o.cardType, o.kind, o.value, o.max, o.min || 0].join('|'); }
+function usedKeys(key) { return [key, key.replace(/\|[^|]*$/, '')]; }
+function usedOn(used, o) { return usedKeys(offerKey(o)).map(k => (used || {})[k]).find(Boolean); }
+// What tells two carts apart: the products, their prices and how many of each.
+function cartOf(items) { return JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); }
 function offerValue(o, items) {
   return Math.min(items, o.kind === 'pct' ? Math.min(items * o.value / 100, o.max || Infinity) : o.value);
 }
@@ -13,7 +18,7 @@ function offerValue(o, items) {
 // Per card: the best coupon or bank offer unlocked at this cart value (both, where the app allows combining them),
 // then the app's own cashback (e.g. Amazon's ₹50 above ₹499), then the card's cashback on what you pay.
 function payBest(app, items, fees, wallet, stack) {
-  const offers = wallet.offers.filter(o => (o.app === app || o.app === 'Any') && !(wallet.used || {})[offerKey(o)]);
+  const offers = wallet.offers.filter(o => (o.app === app || o.app === 'Any') && !usedOn(wallet.used, o));
   const biggest = list => list.reduce((a, o) => (!a || offerValue(o, items) > offerValue(a, items) ? o : a), null);
   const worth = o => (o ? offerValue(o, items) : 0);
   const ways = [null].concat(wallet.cards).map(card => {

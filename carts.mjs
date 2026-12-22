@@ -173,12 +173,15 @@ async function flipkartOffers(page) {
   await next.waitFor({ timeout: 12000 });
   // the terms are in what Flipkart sends for that page; once drawn, the page itself no longer holds them
   let html = '';
-  page.on('response', async r => { if (r.url().includes('flipkart.com/payments')) { const t = await r.text().catch(() => ''); if (t.includes('"offerDescription"')) html = t; } });
-  for (let i = 0; i < 4 && !page.url().includes('/payments'); i++) { // the button shows before it works
-    await safeClick(next, 3000).catch(() => {});
-    await page.waitForURL(u => u.pathname.startsWith('/payments'), { timeout: 4000, waitUntil: 'commit' }).catch(() => {});
-  }
-  for (const t = Date.now(); Date.now() - t < 8000 && !html;) await page.waitForTimeout(300);
+  const listen = async r => { if (r.url().includes('flipkart.com/payments')) { const t = await r.text().catch(() => ''); if (t.includes('"offerDescription"')) html = t; } };
+  page.on('response', listen);
+  try {
+    for (let i = 0; i < 4 && !page.url().includes('/payments'); i++) { // the button shows before it works
+      await safeClick(next, 3000).catch(() => {});
+      await page.waitForURL(u => u.pathname.startsWith('/payments'), { timeout: 4000, waitUntil: 'commit' }).catch(() => {});
+    }
+    for (const t = Date.now(); Date.now() - t < 8000 && !html;) await page.waitForTimeout(300);
+  } finally { page.off('response', listen); } // the tab is used again: listeners must not pile up on it
   return [...html.matchAll(/"offerDescription":\{[^{}]*?"text":("(?:[^"\\]|\\.)*")/g)].map(m => JSON.parse(m[1])).join('\n');
 }
 // BigBasket's payment options sit in a frame of their own, which loads some seconds after the page.
@@ -299,17 +302,18 @@ async function addOne(page, p, it) {
 }
 
 // What to change in a cart that holds `had` so that it holds `items`: { added, gone }; quantities are set in the cart.
-// null = fill it from scratch: nothing known to be in it, or one product on the list twice, which can't be told apart.
+// gone = null: empty it and fill it from scratch, as nothing is known to be in it, or one product is on the list twice, which
+// can't be told apart. Used for every app, Instamart included.
 export function cartChange(had, items) {
   const key = it => it.name + '|' + it.price, keys = l => new Set(l.map(key));
-  if (!had || keys(had).size < had.length || keys(items).size < items.length) return null;
+  if (!had || !items || keys(had).size < had.length || keys(items).size < items.length) return { added: items, gone: null };
   return { added: items.filter(it => !keys(had).has(key(it))), gone: had.filter(it => !keys(items).has(key(it))) };
 }
 
 // The whole job for one app. `step(text)` reports progress. `had` = what the tool last put in this cart, if it is still
 // there: then only the difference is changed. The total check at the end shows if that went wrong.
 export async function cartFor(page, p, items, step, had = null) {
-  const { added, gone } = cartChange(had, items) || { added: items, gone: null };
+  const { added, gone } = cartChange(had, items);
   if (!gone) {
     step('emptying the cart');
     if (!await emptyCart(page, p.name)) return { error: 'could not empty the cart, so its total would be wrong' };
@@ -330,12 +334,13 @@ export async function cartFor(page, p, items, step, had = null) {
   const cart = await readCart(page, p.name, items, gone || []);
   if (cart.error) return cart;
   if (!cart.bill) return { error: 'the cart did not show a bill' };
-  const expected = items.reduce((s, it) => s + it.price * (it.count || 1), 0);
-  // Cart total far from the searched prices = an item is missing or doubled. Small differences are real price changes.
-  if (Math.abs(cart.bill.items - expected) > Math.max(5, expected * 0.1)) {
-    return { ...cart, error: `cart shows ₹${cart.bill.items} for the items, expected ₹${expected}` };
-  }
-  return cart;
+  const wrong = totalWrong(cart.bill, items);
+  return wrong ? { ...cart, error: wrong } : cart;
 }
-export const cartUrl = app => CARTS[app]?.url;
+// A cart total far from the searched prices = an item is missing or doubled; small differences are real price changes.
+// Returns what is wrong, or ''. Used for every app, Instamart included.
+export function totalWrong(bill, items) {
+  const expected = items.reduce((s, it) => s + it.price * (it.count || 1), 0);
+  return Math.abs(bill.items - expected) > Math.max(5, expected * 0.1) ? `cart shows ₹${bill.items} for the items, expected ₹${expected}` : '';
+}
 export const showCart = (page, app) => openCart(page, app);

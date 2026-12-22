@@ -11,7 +11,7 @@ import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cartChange, cartFor, cartUrl, emptyCart, showCart } from './carts.mjs';
+import { cartChange, cartFor, emptyCart, showCart, totalWrong } from './carts.mjs';
 import { awake, newTab, parseBill, parseOffers, readBanners, sensible } from './offers.mjs';
 import { ADDRESS, LOCATION } from './settings.mjs';
 
@@ -43,12 +43,17 @@ function cleanWallet(w) {
       value: num(o.value), min: num(o.min), max: num(o.max), text: String(o.text || '').slice(0, 160), from: String(o.from || 'you').slice(0, 30) })),
   };
 }
-// Which card and offers make a cart cheapest: shared with the results page, so both always agree.
+// Saves the cards & offers sent from the search page. Offers marked as used stay marked: that is done on the results page.
+const storeWallet = sent => { const w = { ...cleanWallet(sent), used: loadWallet().used }; saveWallet(w); return w; };
+// Which card and offers make a cart cheapest, and what tells two carts apart: shared with the results page, so both always agree.
 const PAY = readFileSync(resolve(import.meta.dirname, 'pay.js'), 'utf8');
-const payBest = new Function(`${PAY}\nreturn payBest;`)();
+const { payBest, cartOf, usedKeys } = new Function(`${PAY}\nreturn { payBest, cartOf, usedKeys };`)();
 
 const readJson = (file, otherwise) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return otherwise; } };
 const dayOf = t => new Date(t).toLocaleDateString('en-CA'); // 2026-12-16, in local time
+// A request's body (up to 5 MB), and the JSON in it ({} if there is none).
+const bodyOf = req => new Promise(done => { let b = ''; req.on('data', c => { if (b.length < 5e6) b += c; }); req.on('end', () => done(b)); });
+const jsonOf = req => bodyOf(req).then(b => JSON.parse(b) ?? {}).catch(() => ({}));
 
 // Prices seen in past searches: { "app|name|size": [["2026-12-08", 324], ...] }, one a day, newest last.
 const HISTORY_FILE = resolve(import.meta.dirname, 'price-history.json');
@@ -167,9 +172,22 @@ function linkProfile() {
   try { rmdirSync(SHORT_PROFILE); } catch {} // a link to an old place: removes the link only
   symlinkSync(PROFILE_DIR, SHORT_PROFILE, 'junction');
 }
+// The tool's Chrome, as Chrome itself describes it: json/list, its tabs; json/version, the address that controls it.
+const devtools = path => `http://127.0.0.1:${DEBUG_PORT}/json/${path}`;
+// Closes the tool's own Chrome, unless one of its tabs is on a checkout or payment page: you may be paying there.
+async function closeTool() {
+  const tabs = await fetch(devtools('list')).then(r => r.json(), () => null); // null: it is not open
+  if (!tabs || tabs.some(t => t.type === 'page' && /checkout|payment/i.test(t.url))) return;
+  const { webSocketDebuggerUrl } = await fetch(devtools('version')).then(r => r.json());
+  await new Promise(done => {
+    const ws = new WebSocket(webSocketDebuggerUrl), end = () => { clearTimeout(timer); ws.close(); done(); }, timer = setTimeout(end, 5000);
+    ws.onopen = () => ws.send('{"id":1,"method":"Browser.close"}'); // as if you closed its window
+    ws.onmessage = ws.onclose = ws.onerror = end;
+  });
+}
 // One page that has frozen keeps the tool from attaching to Chrome at all: closes the tabs that don't answer.
 async function closeFrozen() {
-  const at = path => `http://127.0.0.1:${DEBUG_PORT}/json/${path}`;
+  const at = devtools;
   const tabs = (await (await fetch(at('list'))).json()).filter(t => t.type === 'page');
   const answers = t => new Promise(done => {
     const ws = new WebSocket(t.webSocketDebuggerUrl), end = yes => { clearTimeout(timer); ws.close(); done(yes); };
@@ -204,7 +222,25 @@ async function launch() {
     for (let i = 0; i < 80 && !browser; i++) browser = await attach().catch(() => new Promise(r => setTimeout(r, 250)));
   }
   if (!browser) throw new Error('Could not start Chrome');
+  await unminimise(browser).catch(() => {});
   return { browser, context: browser.contexts()[0] };
+}
+// A minimised window draws nothing, so the apps would show no products. Brings the tool's Chrome back behind your other
+// windows, without taking the focus (behind.ps1); only if that fails, the way Chrome itself does it, which brings it forward.
+async function unminimise(browser) {
+  const cdp = await browser.newBrowserCDPSession();
+  try {
+    const minimised = async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      const windows = await Promise.all(targetInfos.filter(t => t.type === 'page').map(t => cdp.send('Browser.getWindowForTarget', { targetId: t.targetId }).catch(() => null)));
+      return [...new Set(windows.filter(w => w?.bounds.windowState === 'minimized').map(w => w.windowId))];
+    };
+    if (!(await minimised()).length) return;
+    await new Promise(done => spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'behind.ps1'), String(DEBUG_PORT)],
+      { stdio: 'ignore', windowsHide: true }).on('exit', done).on('error', done));
+    await new Promise(r => setTimeout(r, 500)); // for Chrome to notice it is back
+    for (const windowId of await minimised()) await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  } finally { await cdp.detach().catch(() => {}); }
 }
 // Open a page or file in your everyday Chrome (not the tool's own profile, not the Windows default browser).
 // Opens in your normal Chrome, always in the "Default" profile (where the Instamart extension is),
@@ -278,7 +314,8 @@ async function searchPlatform(page, p, query) {
     }
     if (!result.products.length) {
       result.error = 'No products found (no results, location not set, or the site blocked the request).';
-      result.screenshot = (await page.screenshot({ type: 'jpeg', quality: 50 })).toString('base64');
+      // a picture that fails must not hide why there are no products
+      result.screenshot = await page.screenshot({ type: 'jpeg', quality: 50, timeout: 10000 }).then(b => b.toString('base64'), () => null);
     }
   } catch (e) {
     result.error = e.message.split('\n')[0];
@@ -528,6 +565,24 @@ const BAR_JS = `function setBar(kind, pct, text) {
   bar.querySelector('em').textContent = Math.round(pct) + '%';
   bar.querySelector('u').style.width = pct + '%';
 }`;
+// Tells the tool when its page opens (and every 30 seconds after), and when it closes, reloads or moves on: once none is
+// open, the tool closes too (see watchPages). Each copy of the page has its own name, so a reload or a second tab is told apart.
+const TRACK_JS = token => `<script>{const page = Math.random().toString(36).slice(2), tell = what => navigator.sendBeacon('/' + what, JSON.stringify({ token: '${token}', page }));
+addEventListener('pageshow', () => tell('here')); addEventListener('pagehide', () => tell('gone')); setInterval(() => tell('here'), 30000);}</script>`;
+// Notices that the page you searched from was closed: `closed` runs once no copy of it has been open for 10 seconds (a
+// reload is back long before that). `seen(what, page)` takes each page's 'here' and 'gone'. A page that went without a
+// word (Chrome unloads a tab left in the background to save memory, and loads it anew when you go back to it) no longer
+// counts once it has been silent for 3 minutes; a page that is open says 'here' at least once a minute, even in the background.
+function watchPages(closed) {
+  const open = new Map(); // each page, and when it last said 'here'
+  let timer;
+  return (what, page) => {
+    if (what === 'here') { open.set(page, Date.now()); clearTimeout(timer); return; }
+    if (!open.delete(page)) return;
+    for (const [p, t] of open) if (Date.now() - t > 3 * 60 * 1000) open.delete(p);
+    if (!open.size) { clearTimeout(timer); timer = setTimeout(closed, 10000); }
+  };
+}
 
 const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f5f5f7;color:#1d1d1f}
@@ -567,7 +622,6 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   #pickdlg .pn,#pickdlg .pt{font-size:13px} #pickdlg .pt{font-weight:600} #pickdlg .pq{font-size:12px;color:#777} #pickdlg .oosn{font-size:12px;color:#b42318} #pickdlg .pp{flex:none;font-size:14px}
   .mine{font-size:11px;font-weight:600;color:#1a7f37;background:#e3f6e8;border-radius:6px;padding:3px 6px;margin-top:4px}
   .hidden{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:#777;margin-top:8px}
-  .hidden select{width:auto}
   .status2{font-size:15px;color:#7a5a00} .winner{font-size:18px;margin:8px 0 12px} .winner small{display:block;font-size:13px;color:#555;margin-top:4px}
   .deal{margin:8px 0;line-height:2} .chip{display:inline-block;font-size:13px;line-height:1.4;background:#fff;border:1px solid #ddd;border-radius:14px;padding:3px 10px;margin:0 0 0 6px}
   .deal .none{color:#777;font-size:13px} .deal ul,.help ul{margin:6px 0;padding-left:20px;font-size:12px;color:#555}
@@ -600,10 +654,8 @@ const page = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>${CSS}</style></head><body>${body}</body></html>`;
 const stamp = () => `<div class="sub">${esc(LOCATION)} · ${new Date().toLocaleString('en-IN')}</div>`;
 
-const renderReport = (query, results) => renderPage([{ query, results }]);
-
 // The results page for one item or a shopping list. The top rows and basket table are drawn in the browser
-// (CLIENT below) from DATA, so picking a different product in a dropdown re-ranks and re-totals instantly.
+// (CLIENT below) from DATA, so picking a different product re-ranks and re-totals instantly.
 // `cart` = { token, version } while the tool can check carts and change the list for this page; `live` = a finished cart check to show.
 function renderPage(items, cart = null, live = null) {
   const data = items.map(it => ({ ...rankItem(it.query, it.results), count: it.count || 1 }));
@@ -613,7 +665,7 @@ function renderPage(items, cart = null, live = null) {
   // a drop-down: its title carries the main result (filled in by foldTitles), so it can stay shut
   const fold = (id, title, inner, cls = '', open = false) => `<details class="top fold ${cls}" id="${id}"${open ? ' open' : ''}><summary>${title}<span class="sum" id="${id}-sum"></span></summary>${inner}</details>`;
   const topBox = i => `<div id="top${i}"></div>
-<p class="help">Cheapest first. Wrong product? Pick the right one in the dropdown under it. Your pick is remembered for the next time you search this.</p>`;
+<p class="help">Cheapest first. Wrong product? Pick the right one with the button under it. Your pick is remembered for the next time you search this.</p>`;
   const offersBox = `<section class="top offers"><h2>💰 What you'd actually pay</h2><div id="offers"></div></section>
 ${fold('mix', '🛒 Your final cart: choose any product from any app', '<div id="mixpick"></div><div id="mixpay"></div>', 'mix')}
 ${fold('offerbox', '🎁 Offers for this cart', '<div id="deals"></div>', 'deals')}`;
@@ -627,7 +679,7 @@ ${items.map((it, i) => fold(`item${i}`, `${i + 1}. ${esc(it.query)}${times(it)}`
     : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${fold('item0', '🏷️ Top match on each app', topBox(0) + appRows(items[0].results), '', true)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
-    `${cart ? barHtml('busy', 0, 'Opening the results…') : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))}, OFFERS = ${json(knownOffers())};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
+    `${cart ? barHtml('busy', 0, 'Opening the results…') + TRACK_JS(cart.token) : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))}, OFFERS = ${json(knownOffers())};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
 }
 
 // What a retry of an app searches: the items it found nothing for, or everything if it found something for each.
@@ -649,7 +701,7 @@ function retryBox(items) {
 }
 
 // Shown while searching: each app's pick and price as soon as that app answers.
-function progressPage(items, all, done) {
+function progressPage(items, all, done, token) {
   const cell = (it, p) => {
     const a = it.apps.find(x => x.name === p.name), x = a?.products[a.pick];
     if (!a) return '<td class="na">⏳</td>';
@@ -662,7 +714,7 @@ function progressPage(items, all, done) {
   return page('Searching…', `${barHtml('busy', Math.max(3, 100 * got / total), got < total ? `Searching: ${got} of ${total} app searches done. The results open here by themselves.` : 'Putting the results together.')}<h1>Searching ${items.length > 1 ? `${items.length} items` : `“${esc(items[0])}”`} on ${PLATFORMS.length} apps…</h1>${stamp()}
 <section class="top"><h2>⚡ Prices so far</h2><div class="wrap"><table class="basket early"><tr><th>Item</th>${PLATFORMS.map(p => `<th><span class="dot" style="background:${p.color}"></span>${esc(p.name)}</th>`).join('')}</tr>
 ${rows.map(r => `<tr><td>${esc(r.q)}<small>${r.n === PLATFORMS.length ? '✓ all apps' : `⏳ ${r.n} of ${PLATFORMS.length} apps`}</small></td>${PLATFORMS.map(p => cell(r, p)).join('')}</tr>`).join('')}</table></div>
-<p class="help">Prices for one of each item, without fees, and a pick can still change as more apps answer. Green = lowest so far, ⚠ = not an exact match. Nothing is added to any cart: you choose that on the results page. A small Instamart window opens in the corner for each item and closes by itself; just don't cover it.</p></section>`)
+<p class="help">Prices for one of each item, without fees, and a pick can still change as more apps answer. Green = lowest so far, ⚠ = not an exact match. Nothing is added to any cart: you choose that on the results page. A small Instamart window opens in the corner for each item and closes by itself; just don't cover it.</p></section>${TRACK_JS(token)}`)
     .replace('<head>', '<head><meta http-equiv="refresh" content="2">');
 }
 
@@ -676,7 +728,7 @@ ${r.error
     : `<div class="row">${r.products.map(p => card(p, r)).join('')}</div>`}`).join('')}</details>`;
 }
 
-// Runs in the results page: draws each item's top row (with a product dropdown per app) and the basket
+// Runs in the results page: draws each item's top row (with a product picker per app) and the basket
 // table from DATA, and redraws them when you pick a product. Picks are saved in the browser (localStorage)
 // per item + app, so searching the same item again starts from your pick.
 const CLIENT = String.raw`
@@ -784,7 +836,7 @@ function basket() {
     + '<tr class="total"><td>Basket total</td>' + totals.map(t => '<td class="' + (t === winner ? 'win' : '') + '">' + (t.n ? rs(t.sum) : '—')
       + '<small>' + (t === winner ? 'cheapest full basket' : t.n < DATA.length ? t.n + ' of ' + DATA.length + ' items' : 'all items') + '</small></td>').join('')
     + '<td>' + (mix.every(Boolean) ? rs(round(mix.reduce((s, e, i) => s + e.p.price * DATA[i].count, 0))) : '—') + '<small>buying each where cheapest</small></td></tr></table></div>'
-    + '<p class="help">Green = cheapest for that item. ⚠ = not an exact match (hover to see why) and not counted; fix it with the dropdowns under each item. Click an item for its full results.</p>';
+    + '<p class="help">Green = cheapest for that item. ⚠ = not an exact match (hover to see why) and not counted; fix it with the buttons under each item. Click an item for its full results.</p>';
 }
 // ---- Real cart totals: for each app you tick, the tool empties its cart, adds these products and reads the bill and
 // offers. With several ticked, the items stay only in the cheapest one's cart. LIVE is what it found (null until a tick).
@@ -796,7 +848,6 @@ const got = name => DATA.map(it => entry(it.apps.find(a => a.name === name) || {
 // You can tick every app that has a product in stock for each item; one that is not an exact match is marked as different.
 const inStock = e => e && e.p.status === 'available';
 const ticked = name => !!(LIVE && !LIVE.mix && LIVE.apps && LIVE.apps[name]); // LIVE.mix: the carts hold your final cart instead
-const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count])); // what decides an app's cart total
 const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
 const r2 = n => rs(Math.round(n * 100) / 100);
 const seenOn = o => o.day ? ' <span class="na2">seen ' + (o.day === new Date().toLocaleDateString('en-CA') ? 'today' : dayName(o.day)) + '</span>' : '';
@@ -819,12 +870,12 @@ function payRows() {
     if (live && /^only \d/.test(live.error || '')) return { name, why: live.error }; // it won't sell you that many
     if (live && live.bill && !live.error) {
       const r = payBest(name, live.bill.items, live.bill.fees, w, live.stack);
-      return { name, ...r, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; '), bill: live.bill, short: Math.max(0, live.bill.minOrder - live.bill.items) };
+      return { name, ...r, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; '), bill: live.bill, minOrder: live.bill.minOrder, short: Math.max(0, live.bill.minOrder - live.bill.items) };
     }
     if ((live && live.error) || !ticked(name)) {
-      // no total from its cart (not ticked, or it could not be read): what it would cost with the fees seen before
-      const fee = seenFees(name).filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0];
-      return { name, ...payBest(name, sum, fee ? fee.fees : 0, w, stackOf(name)), [live ? 'est' : 'guess']: live ? live.error : true, noFee: !fee, differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; ') };
+      // no total from its cart (not ticked, or it could not be read): what it would cost with the fees and minimum order seen before
+      const fee = feeFor(name, sum), minOrder = minOrderOf(name);
+      return { name, ...payBest(name, sum, fee ? fee.fees : 0, w, stackOf(name)), [live ? 'est' : 'guess']: live ? live.error : true, noFee: !fee, minOrder, short: Math.max(0, minOrder - sum), differs: items.filter(e => !ok(e)).map(e => e.p.note).join('; ') };
     }
     return { name, ...payBest(name, sum, 0, w, stackOf(name)), step: same && LIVE.running ? LIVE.step[name] || 'waiting' : 'not checked: the tool has stopped, so search again' };
   });
@@ -841,8 +892,7 @@ const lowest = (i, names) => names.map(n => entryAt(i, n)).filter(ok).reduce((a,
 // want a bigger order goes last.
 function cheapestNow() {
   if (startApp && LIVE && LIVE.running) return startApp; // half-read carts would make it jump about
-  const under = r => !r.bill && r.items < Math.max(0, ...seenFees(r.name).map(f => f.minOrder || 0));
-  return startApp = payRows().filter(r => !r.why && !r.step && !r.short && !r.differs).sort((a, b) => !!b.bill - !!a.bill || under(a) - under(b) || !!a.noFee - !!b.noFee || a.net - b.net)[0] || null;
+  return startApp = payRows().filter(r => !r.why && !r.step && !(r.bill && r.short) && !r.differs).sort((a, b) => !!b.bill - !!a.bill || (a.short > 0) - (b.short > 0) || !!a.noFee - !!b.noFee || a.net - b.net)[0] || null;
 }
 function chosenAt(i) {
   const m = MIX[mixId(DATA[i])], app = m && DATA[i].apps.find(a => a.name === m.app);
@@ -901,7 +951,7 @@ function mixRows() {
     const sum = Math.round(job.reduce((t, x) => t + x.price * x.count, 0) * 100) / 100;
     const same = LIVE && LIVE.apps && cartOf(LIVE.apps[name]) === cartOf(job), live = same && LIVE.results[name];
     if (live && live.bill && !live.error) return { name, job, ...payBest(name, live.bill.items, live.bill.fees, w, live.stack), bill: live.bill, minOrder: live.bill.minOrder, short: Math.max(0, live.bill.minOrder - live.bill.items) };
-    const seen = seenFees(name), near = seen.filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0], minOrder = Math.max(0, ...seen.map(f => f.minOrder || 0));
+    const near = feeFor(name, sum), minOrder = minOrderOf(name);
     return { name, job, ...payBest(name, sum, near ? near.fees : 0, w, stackOf(name)), noFee: !near, minOrder, short: Math.max(0, minOrder - sum), err: live && live.error, step: LIVE && LIVE.mix && LIVE.running && !live ? LIVE.step[name] || 'waiting' : '' };
   });
 }
@@ -936,7 +986,8 @@ function sendMix(empty = false) {
   setMix(mixNames(mixList())); // from here on these stay put, whichever app turns out cheapest
   const apps = mixJobs(), old = (LIVE && LIVE.apps) || {};
   if (!Object.keys(apps).length) return;
-  for (const [n, r] of Object.entries((LIVE && LIVE.results) || {})) if (r.bill && !r.error) (FEES[n] ??= []).push(r.bill); // still to compare with, once those carts are emptied
+  // still to compare with, once those carts are emptied (once each: this runs at every change)
+  for (const [n, r] of Object.entries((LIVE && LIVE.results) || {})) if (r.bill && !r.error && !(FEES[n] ??= []).some(f => f.items === r.bill.items && f.fees === r.bill.fees)) FEES[n].push(r.bill);
   LIVE = { promos: {}, ...LIVE, mix: true, apps, step: { ...(LIVE && LIVE.step) }, results: { ...(LIVE && LIVE.results) } };
   for (const n of Object.keys(apps)) if (empty || cartOf(apps[n]) !== cartOf(old[n]) || (LIVE.results[n] || {}).error) { delete LIVE.results[n]; LIVE.step[n] = 'waiting'; }
   tellTool({ mix: true, apps, empty });
@@ -945,7 +996,8 @@ function sendMix(empty = false) {
 const cartsDiffer = () => { const want = LIVE.mix ? mixJobs() : null; return [...new Set(Object.keys(LIVE.apps).concat(Object.keys(want || {})))].some(n => cartOf(want ? want[n] : jobOf(n)) !== cartOf(LIVE.apps[n])); };
 function offersTable() {
   const all = payRows(), done = all.filter(r => r.bill).sort((a, b) => (a.short > 0) - (b.short > 0) || !!a.differs - !!b.differs || a.net - b.net);
-  const guess = all.filter(r => r.guess).sort((a, b) => a.noFee - b.noFee || !!a.differs - !!b.differs || a.net - b.net); // fees not known: last, its cost is too low
+  // below the app's minimum order (it would not take it) or fees not known (the cost is too low): last
+  const guess = all.filter(r => r.guess).sort((a, b) => (a.short > 0) - (b.short > 0) || a.noFee - b.noFee || !!a.differs - !!b.differs || a.net - b.net);
   const mixing = LIVE && LIVE.mix, any = appNames.some(ticked), est = all.filter(r => r.est), waiting = all.filter(r => r.step), failed = all.filter(r => r.why);
   const best = mixing ? null : done.find(r => !r.short), running = LIVE && LIVE.running;
   const redo = running && (LIVE.settled || LIVE.read), busy = waiting.map(r => r.name).join(', ');
@@ -953,7 +1005,7 @@ function offersTable() {
   const finished = (any || mixing) && CART && LIVE.settled && !running && !LIVE.gone && !searching;
   readyOn = !finished ? null : mixing ? (LIVE.keepNote ? '' : Object.keys(LIVE.apps).join(' + ')) : best && LIVE.keep === best.name && !LIVE.keepNote ? best.name : '';
   const ready = !finished ? '' : readyOn ? '<div class="ready">✅ Ready to order on ' + esc(readyOn) + '</div>' : '<div class="ready check">All checks finished. Read the notes below before you order.</div>';
-  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 ' + (guess[0] ? 'Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + '. ' : '') + 'Tick an app to add to its cart.'
+  const invite = any || !CART || (LIVE && LIVE.gone) ? '' : mixing ? '<p class="winner">🛒 The carts follow <a href="#mix">Your final cart</a>, below.<small>Ticking an app here goes back to comparing: your whole list goes in its cart, and the others are emptied.</small></p>' : '<p class="winner">🛒 ' + (guess[0] ? 'Cheapest by estimate: <b>' + esc(guess[0].name) + '</b>, about <b>' + r2(guess[0].net) + '</b>' + (guess[0].noFee ? ' before delivery fees' : '') + (guess[0].short ? ', but that is below its ' + rs(guess[0].minOrder) + ' minimum order' : '') + '. ' : '') + 'Tick an app to add to its cart.'
     + '<small>Ticking empties that app\'s cart, adds your items and reads the real fees and offers. Tick several and your items stay only in the cheapest. To buy from more than one app, use <a href="#mix">Your final cart</a>.</small></p>';
   const head = (LIVE && LIVE.gone ? '<p class="help">The tool has stopped (it waits 30 minutes after a search). Search again to fill a cart.</p>' : '') + invite + ready
     + (running ? '<p class="status2">⏳ ' + (LIVE.moving ? 'Putting your items in ' + esc(LIVE.moving) + '\'s cart' + (mixing ? '.' : ', now the cheapest.') : mixing ? 'Filling your final cart and reading the delivery fees and offers.' : busy ? 'Filling the cart on ' + esc(busy) + ' and reading the delivery fees and offers.' : 'Tidying up: your items stay only in the cheapest app\'s cart.') + ' Leave the other Chrome window alone until it finishes.</p>' : '')
@@ -973,7 +1025,7 @@ function offersTable() {
     + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>' + seenOn(o)).join('<br>') || '—')
     + (r.next && r.bill ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + ' <span class="na2">' + r.rate + '%</span>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
     + (r.back || r.promoBack ? '<span title="' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '">' + r2(r.back + r.promoBack) + (r.promoBack ? ' <span class="na2">incl. ' + r2(r.promoBack) + ' from the app</span>' : '') + '</span>' : '—')
-    + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
+    + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
   return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? allBtn + '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
@@ -994,7 +1046,7 @@ function dealsBox() {
     const img = (list.find(o => o.img) || {}).img;
     const days = list.map(o => o.day).filter(Boolean).sort();
     return '<div class="deal"><b><span class="dot" style="display:inline-block;background:' + colorOf(name) + '"></span> ' + esc(name) + '</b>' + (days.length ? ' <span class="none">remembered, as seen ' + (days[0] === new Date().toLocaleDateString('en-CA') ? 'today' : 'on ' + dayName(days[0])) + '</span>' : '')
-      + list.slice(0, 8).map(o => { const key = offerKey(o), gone = w.used[key];
+      + list.slice(0, 8).map(o => { const key = offerKey(o), gone = usedOn(w.used, o);
         const link = o.promo || !CART || (LIVE && LIVE.gone) ? '' : '<button class="use" data-key="' + esc(key) + '">' + (gone ? 'undo' : 'I\'ve used this') + '</button>';
         if (gone) return '<span class="chip used"><s>' + esc(offerText(o)) + '</s> used ' + dayName(gone) + link + '</span>';
         const used = r.promo === o || (r.used || []).includes(o), more = items == null ? null : o.min - items;
@@ -1011,8 +1063,8 @@ const ask = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify({
 document.getElementById('deals').addEventListener('click', async e => {
   const key = e.target.dataset && e.target.dataset.key;
   if (!key) return;
-  const used = { ...WALLET.used }, on = !used[key];
-  if (on) used[key] = new Date().toLocaleDateString('en-CA'); else delete used[key];
+  const used = { ...WALLET.used }, on = !usedKeys(key).some(k => used[k]);
+  if (on) used[key] = new Date().toLocaleDateString('en-CA'); else for (const k of usedKeys(key)) delete used[k];
   WALLET.used = used;
   renderPay();
   const n = ++sent;
@@ -1023,6 +1075,10 @@ document.getElementById('deals').addEventListener('click', async e => {
 // The cheapest way to buy the list from two apps. Fees for part of the list come from real carts seen before: the largest
 // one that was no bigger than this, since fees only fall as a cart grows. No such cart seen = not suggested.
 const seenFees = name => (FEES[name] || []).concat(LIVE && LIVE.results[name] && LIVE.results[name].bill && !LIVE.results[name].error ? [LIVE.results[name].bill] : []);
+// The fees for a cart of that many rupees: those of the largest cart seen that was no bigger (null: none that small). And the
+// smallest order the app takes, as far as its carts have shown.
+const feeFor = (name, sum) => seenFees(name).filter(f => f.items <= sum).sort((a, b) => b.items - a.items)[0] || null;
+const minOrderOf = name => Math.max(0, ...seenFees(name).map(f => f.minOrder || 0));
 let splitKey = '', splitFound = null;
 function splitOrder() {
   if (DATA.length < 2) return null;
@@ -1033,8 +1089,8 @@ function splitOrder() {
   const pay = (a, sum) => {
     const name = appNames[a], v = Math.round(sum * 100) / 100, k = a + ':' + v;
     if (k in memo) return memo[k];
-    const seen = seenFees(name), near = seen.filter(f => f.items <= v).sort((x, y) => y.items - x.items)[0];
-    if (!near || v < Math.max(...seen.map(f => f.minOrder || 0))) return memo[k] = null;
+    const near = feeFor(name, v);
+    if (!near || v < minOrderOf(name)) return memo[k] = null;
     return memo[k] = payBest(name, v, near.fees, w, stackOf(name));
   };
   let best = null;
@@ -1056,8 +1112,8 @@ function splitOrder() {
 function splitBox(best) {
   if (DATA.length < 2 || (LIVE && LIVE.running && !(LIVE.read || LIVE.settled))) return '';
   // compared with the cheapest app that has it all and takes an order this size, ticked or not
-  const s = splitOrder(), least = r => Math.max(0, ...seenFees(r.name).map(f => f.minOrder || 0));
-  const whole = payRows().filter(r => !r.why && !r.step && !r.short && !r.differs && (r.bill || r.items >= least(r)));
+  const s = splitOrder();
+  const whole = payRows().filter(r => !r.why && !r.step && !r.short && !r.differs);
   const one = whole.filter(r => !r.noFee).sort((a, b) => a.net - b.net)[0];
   if (!one && whole.length) return ''; // its fees aren't known, so neither is the saving
   if (!s || (one && s.net > one.net - 1)) return best ? '<p class="help">🔀 Splitting the list between two apps ' + (s ? 'is not cheaper: ' + r2(s.net) + ' at best' : 'could not be worked out: no fees seen yet for carts that small') + '.</p>' : '';
@@ -1107,7 +1163,7 @@ function biggerBox(best, rows) {
 // ---- Your list: change it here. Only new or reworded items are searched; the others keep their results and your picks.
 let searching = null, editing = -1, refill = 0;
 const listText = it => it.query + (it.count > 1 ? ' x' + it.count : '');
-const whatFor = s => s.apps ? s.apps.join(', ') + ' again for ' + s.items.join(', ') : s.items.join(', ');
+const whatFor = s => s.apps ? s.apps.join(', ') + (s.late ? ', which is slow to answer, for ' : ' again for ') + s.items.join(', ') : s.items.join(', ');
 const listMsg = text => { document.getElementById('listmsg').textContent = text; };
 function drawList() {
   const box = document.getElementById('list');
@@ -1365,16 +1421,21 @@ async function search(input, showResults = openInChrome) {
   const server = await resultsServer(token);
   const done = items.map(() => 0); // apps finished, per item
   let all = list.map(it => ({ ...it, results: [] }));
-  const progress = () => server.show(progressPage(items, all, done));
+  const progress = () => server.show(progressPage(items, all, done, token));
   mkdirSync(RESULTS_DIR, { recursive: true });
   progress();
   showResults(server.url);
-  await searchItems(all, i => { done[i]++; progress(); });
+  let tick = i => { done[i]++; progress(); };
+  const late = await searchItems(all, i => tick(i), null, true);
+  tick = () => {}; // the results page is up from here
   const save = () => { saveJson(nameOf(all), all); writeReport(nameOf(all), renderPage(all), false); }; // the copy to keep; the cart totals are added once checked
   const show = () => server.show(renderPage(all, { token, version: server.state.version }));
   save();
   show(); // the open tab picks this up on its next reload
-  console.log('\nDone. Tick an app on the results page to fill its cart, or change your list there. This window waits up to 30 minutes for that; leave it open.');
+  console.log('\nDone. Tick an app on the results page to fill its cart, or change your list there. This window waits up to 30 minutes for that, and closes when you close the results page.');
+  // An app that is slow to answer goes on meanwhile: the page shows it as still searching, and reloads with its results.
+  if (late) searchMore({ apps: late.apps, items: late.items, total: late.left, late: true }, async next => { tick = next; await late.done; server.state.version++; save(); show(); });
+  server.state.starting = false;
   // The list was changed on the results page: search the items that are new, keep the results of the others.
   server.onList(input => {
     const { state } = server, old = new Map(all.map(it => [itemKey(it.query), it]));
@@ -1403,7 +1464,7 @@ async function search(input, showResults = openInChrome) {
       if (found) { server.state.version++; save(); show(); }
     });
   });
-  // Runs a search asked for on the results page, which follows state.searching meanwhile.
+  // Runs a search asked for on the results page, or the rest of a slow app's; the page follows state.searching meanwhile.
   function searchMore(what, run) {
     const { state } = server;
     state.searchError = '';
@@ -1419,41 +1480,45 @@ async function search(input, showResults = openInChrome) {
 }
 
 // Searches these items on every app and puts the results in each item. `tick(i)`: an app has finished item i.
-// `need(app, item)`, for a retry: which of them to search.
-async function searchItems(all, tick, need = null) {
+// `need(app, item)`, for a retry: which of them to search. Returns null once every app has finished; or, `early`, 20 seconds
+// after all apps but one have: then that app's missing results say it is still searching, and it goes on. What it returns
+// then is { apps, items, left, done }: that app, the items it still has to do, how many, and a promise for the end.
+async function searchItems(all, tick, need = null, early = false) {
   const bridge = startBridge();
-  let over = false; // an app that answers after the results are out is ignored
   const apps = PLATFORMS.filter(p => !need || all.some(it => need(p, it)));
   console.log(`Searching ${all.length} item${all.length > 1 ? 's' : ''} on ${need ? apps.map(p => p.name).join(', ') : `${apps.length} apps`}...`);
   // Every app goes through the list at its own pace, in one tab, so a slow app doesn't hold up the others.
   const tool = launch();
   tool.catch(() => {}); // reported below, by the first app that needs it
-  let left = apps.length, late = () => {};
-  const tooLate = new Promise(r => { late = r; });
+  let left = apps.length, cut = () => {};
+  const tooLate = new Promise(r => { cut = r; });
   const lanes = apps.map(async p => {
     const k = PLATFORMS.indexOf(p), page = p.viaExtension ? await new Promise(r => setTimeout(r, 1500)) // the results page's window opens first
       : await tabFor((await tool).context, p);
     for (const [i, { query }] of all.entries()) {
-      if (over) return;
       if (need && !need(p, all[i])) continue;
       if (p.viaExtension) bridge.expect(query);
       const r = p.viaExtension ? await searchViaExtension(bridge, p, query) : await searchPlatform(page, p, query);
-      if (over) return;
-      all[i].results[k] = r;
+      all[i].results[k] = r; // after the wait: a slow app's list is replaced meanwhile
       tick(i);
     }
-    if (--left === 1 && !need) setTimeout(late, 20000); // only one app still searching: it gets 20 more seconds (a retry waits for it)
+    if (--left === 1 && early) setTimeout(() => cut(false), 20000); // only one app still searching: it gets 20 more seconds
   });
-  try {
-    await Promise.race([Promise.all(lanes), tooLate]);
-    for (const a of all) a.results = PLATFORMS.map((p, k) => a.results[k]
-      ?? { ...p, url: p.search(encodeURIComponent(a.query)), products: [], error: 'Took too long, so it was left out. Retry it to include it.', screenshot: null });
-  } finally {
-    over = true;
-    Promise.all(lanes).catch(() => {}); // a late app may still fail once the results are out
+  const done = Promise.all(lanes).finally(async () => {
     await tool.then(t => t.browser.close()).catch(() => {}); // detach only: the cart check goes on in the same window and tabs
     bridge.close();
-  }
+  });
+  const allIn = done.then(() => true);
+  allIn.catch(() => {}); // once the results are out, an app that fails is reported by whoever waits for `done`
+  if (await Promise.race([allIn, tooLate])) return null;
+  const slow = new Set(), items = new Set();
+  let pending = 0;
+  for (const it of all) it.results = PLATFORMS.map((p, k) => {
+    if (it.results[k]) return it.results[k];
+    slow.add(p.name); items.add(it.query); pending++;
+    return { ...p, url: p.search(encodeURIComponent(it.query)), products: [], error: 'Still searching: this app is slow to answer. Its results are added here when they come.', screenshot: null };
+  });
+  return { apps: [...slow], items: [...items], left: pending, done };
 }
 
 // Receives Instamart products from the Chrome extension. Listens on 127.0.0.1 only (this PC), during a search.
@@ -1470,6 +1535,7 @@ function startBridge() {
   const bridge = {
     received: null, // the extension's reply: { products }, { added }, { emptied } or { cart, coupons }
     expect(q, a = null, c = null, w = null) { query = q; add = a; cart = c; want = w; bridge.received = new Promise(r => { deliver = r; }); },
+    reply: seconds => Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]), // null: none in time
     // Has the extension open a page without taking you away from your tab: in a small window in the corner (Instamart draws
     // nothing in a tab that is out of view) or, with tab, in a tab behind yours. The results page must be open for that;
     // if the extension doesn't ask within 4 seconds, the page opens as a normal tab.
@@ -1503,18 +1569,15 @@ function startBridge() {
       return job ? ask() : waiting.add(ask);
     }
     if (req.method === 'POST' && req.url === '/instamart') {
-      let body = '';
-      req.on('data', c => { body += c; });
-      req.on('end', () => {
+      return void bodyOf(req).then(body => {
         // an answer from an earlier search's tab that was slow is not for this one
         try { const reply = JSON.parse(body); if (reply.query === undefined || reply.query === query) deliver(reply); } catch {}
         res.end('{}');
       });
-      return;
     }
     res.statusCode = 404;
     res.end('{}');
-  }).listen(BRIDGE_PORT, '127.0.0.1');
+  }).on('error', e => console.log(`Instamart can't be reached (port ${BRIDGE_PORT}): ${e.message}`)).listen(BRIDGE_PORT, '127.0.0.1');
   return bridge;
 }
 
@@ -1522,10 +1585,7 @@ function startBridge() {
 async function searchViaExtension(bridge, p, query) {
   const url = p.search(encodeURIComponent(query));
   const result = { ...p, url, products: [], error: null, screenshot: null };
-  const attempt = seconds => {
-    bridge.open(url);
-    return Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]);
-  };
+  const attempt = seconds => { bridge.open(url); return bridge.reply(seconds); };
   let products = (await attempt(15))?.products; // it normally answers in about 4 seconds
   if (!products?.length) { // nothing came back: open it again, once
     console.log(`  ${p.name.padEnd(17)} … no results, trying again`);
@@ -1582,10 +1642,10 @@ async function instamartCart(items, step, had = null) {
   const visit = async (url, query, add, cart, seconds, want) => {
     bridge.expect(query, add, cart, want);
     bridge.open(url);
-    return Promise.race([bridge.received, new Promise(r => setTimeout(() => r(null), seconds * 1000))]);
+    return bridge.reply(seconds);
   };
   try {
-    const { added, gone } = (items && cartChange(had, items)) || { added: items, gone: null };
+    const { added, gone } = cartChange(had, items);
     if (!gone) {
       step('emptying the cart');
       const empty = await visit(INSTAMART_CART, '', null, 'empty', 60);
@@ -1601,12 +1661,13 @@ async function instamartCart(items, step, had = null) {
     step('reading delivery fee and offers');
     const want = [...items.map(it => ({ name: it.name, price: it.price, count: it.count || 1 })), ...(gone || []).map(it => ({ name: it.name, price: it.price, count: 0 }))];
     const read = await visit(INSTAMART_CART, '', null, 'read', 60 + 2 * want.reduce((s, it) => s + it.count, 0) + 5 * (gone || []).length, want);
+    if (read?.error) return { error: read.error };
     if (read && !read.counted && want.some(it => it.count > 1)) return { error: 'the Instamart extension is an older version: open chrome://extensions and press Reload on "QC Price Search"' };
     if (read?.limit) return { error: read.limit };
     const bill = parseBill(read?.cart || '');
     if (!bill) return { error: 'the cart did not show a bill' };
-    const expected = items.reduce((s, it) => s + it.price * (it.count || 1), 0);
-    if (Math.abs(bill.items - expected) > Math.max(5, expected * 0.1)) return { bill, error: `cart shows ₹${bill.items} for the items, expected ₹${expected}` };
+    const wrong = totalWrong(bill, items);
+    if (wrong) return { bill, error: wrong };
     const seen = [];
     return { bill, offers: parseOffers(read.coupons || '', 'Instamart', 'cart', bill.items, seen), seen, stack: false };
   } finally { bridge.close(); }
@@ -1721,8 +1782,8 @@ const CART_PORT = 9336;
 async function resultsServer(token) {
   const url = `http://127.0.0.1:${CART_PORT}/`;
   let html = '', onDone = () => {}, changeList = null, retry = null, restart = () => {};
-  const state = { running: false, searching: null, version: 1, apps: null, step: {}, results: {}, promos: {} }, work = { todo: new Set(), filled: new Set(), holds: {}, fresh: new Set() };
-  const cartOf = items => JSON.stringify((items || []).map(i => [i.name, i.price, i.count]));
+  // starting: the first search of the list is not done yet
+  const state = { running: false, searching: null, starting: true, version: 1, apps: null, step: {}, results: {}, promos: {} }, work = { todo: new Set(), filled: new Set(), holds: {}, fresh: new Set() };
   const check = () => {
     if (!state.running && !state.searching) { // a search of new items uses the same tabs: resume() goes on after it
       state.running = true;
@@ -1736,14 +1797,15 @@ async function resultsServer(token) {
     res.setHeader('Cache-Control', 'no-store');
     if (req.headers.host !== `127.0.0.1:${CART_PORT}`) { res.statusCode = 403; return res.end(); }
     if (req.method === 'GET' && req.url === '/') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(html); }
-    if (req.method === 'POST' && req.url === '/quit') { if (state.running || state.searching) res.statusCode = 409; else server.close(); return res.end(); }
-    if (req.method !== 'POST' || !['/compare', '/state', '/used', '/list', '/retry', '/open'].includes(req.url)) { res.statusCode = 404; return res.end(); }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', () => {
-      let job = {};
-      try { job = JSON.parse(body); } catch {}
+    // A new search asks this one to step aside. Only the tool sends that header: a web page would have to ask first, and can't.
+    if (req.method === 'POST' && req.url === '/quit') {
+      if (req.headers['x-qc-quit'] !== '1') res.statusCode = 403; else if (state.running || state.searching || state.starting) res.statusCode = 409; else server.close();
+      return res.end();
+    }
+    if (req.method !== 'POST' || !['/compare', '/state', '/used', '/list', '/retry', '/open', '/here', '/gone'].includes(req.url)) { res.statusCode = 404; return res.end(); }
+    jsonOf(req).then(job => {
       if (job.token !== token) { res.statusCode = 403; return res.end(); }
+      if (req.url === '/here' || req.url === '/gone') { seen(req.url.slice(1), String(job.page)); return res.end(); }
       if (req.url === '/open') { // you clicked a product: show it where you are signed in
         if (!signedInHere(job.url)) { res.statusCode = 400; return res.end(); }
         return void openSignedIn(job.url).catch(e => { console.log('Could not open the link: ' + e.message.split('\n')[0]); res.statusCode = 500; }).finally(() => res.end('{}'));
@@ -1779,7 +1841,7 @@ async function resultsServer(token) {
       }
       if (req.url === '/used' && typeof job.key === 'string' && job.key.length < 200) { // you marked an offer as used, or undid it
         const wallet = loadWallet(), used = { ...wallet.used };
-        if (job.used) used[job.key] = dayOf(Date.now()); else delete used[job.key];
+        if (job.used) used[job.key] = dayOf(Date.now()); else for (const k of usedKeys(job.key)) delete used[k];
         saveWallet({ ...wallet, used });
         // the cheapest app may be another one now: then the items move to its cart
         if (state.running) work.again = true; else if (state.settled && !state.mix && (cheapestApp(state)?.n || null) !== state.keep) check();
@@ -1788,13 +1850,23 @@ async function resultsServer(token) {
       res.end(JSON.stringify(state));
     });
   });
+  // The results page was closed: so is the tool, and its PowerShell window with it. Its Chrome too, unless one of its carts
+  // holds your items: you pay there. (A search from your phone has no such page on this PC: its page is on the phone.)
+  const seen = watchPages(async () => {
+    console.log('\nThe results page was closed, so the tool stops.');
+    if (![...work.filled].some(n => n !== 'Instamart')) await closeTool().catch(() => {});
+    process.exit(0);
+  });
   const closed = new Promise(r => server.on('close', r));
-  for (let i = 0; ; i++) { // an earlier search's server steps aside, unless it is in the middle of a cart check
-    await fetch(url + 'quit', { method: 'POST' }).catch(() => {});
-    const ok = await new Promise(r => { server.once('error', () => r(false)); server.listen(CART_PORT, '127.0.0.1', () => r(true)); });
+  for (let i = 0; ; i++) { // an earlier search's server steps aside, unless it is still searching or checking carts
+    await fetch(url + 'quit', { method: 'POST', headers: { 'X-QC-Quit': '1' } }).catch(() => {});
+    const ok = await new Promise(r => { // a try that failed takes its listeners with it, or they pile up while this waits
+      const no = () => { server.off('listening', yes); r(false); }, yes = () => { server.off('error', no); r(true); };
+      server.once('error', no).once('listening', yes).listen(CART_PORT, '127.0.0.1');
+    });
     if (ok) break;
-    if (i > 90) throw new Error('Another search is still checking carts. Wait for it to finish, then search again.');
-    if (!i) console.log('Waiting for the previous search to finish its cart check...');
+    if (i > 450) throw new Error('Another search is still running. Wait for it to finish, then search again.');
+    if (!i) console.log('Waiting for the previous search to finish...');
     await new Promise(r => setTimeout(r, 2000));
   }
   return { url, state, show: h => { html = h; }, onList: f => { changeList = f; }, onRetry: f => { retry = f; }, resume: () => { restart(); if (work.todo.size || work.again) check(); }, finished: save => {
@@ -1900,8 +1972,8 @@ async function saveWallet() {
   if (r && r.ok) { W = await r.json(); drawWallet(); }
   document.getElementById('wmsg').textContent = r && r.ok ? 'Saved ✓' : 'Could not save: close this tab and click the desktop icon again.';
 }
-drawWallet();
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+drawWallet();
 const q = document.getElementById('q'), list = document.getElementById('list');
 let shown = [], on = -1;
 const parts = () => q.value.split(',');
@@ -1969,50 +2041,58 @@ async function go() {
   if (r && r.ok) location.replace((await r.json()).url); // the results take this tab's place
   else { document.getElementById('msg').textContent = 'Could not start the search. Close this tab and click the desktop icon again.'; setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }
 }
-// The tool stops when this page is left for 20 minutes: then it must not go on saying it is ready.
-let started = false;
-setInterval(() => { if (!started) fetch('/alive').catch(() => { if (!started) setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }); }, 15000);
-</script></body></html>`;
+// The tool stops 20 minutes after this page was last used: then it must not go on saying it is ready.
+let started = false, used = false;
+for (const e of ['keydown', 'click', 'input']) document.addEventListener(e, () => { used = true; });
+setInterval(() => { if (!started) fetch(used ? '/alive?used' : '/alive').catch(() => { if (!started) setBar('stopped', 0, 'The tool has stopped. Click the desktop icon again.'); }); used = false; }, 15000);
+</script>${TRACK_JS(token)}</body></html>`;
 async function ui() {
   const token = randomBytes(16).toString('hex');
   const html = searchPage(token);
 
   const job = await new Promise(resolve => {
+    let chosen = false;
+    // The page was closed without a search: so is the tool, and its PowerShell window with it. Its Chrome too, unless an
+    // earlier search still uses it, or you are paying there.
+    const seen = watchPages(async () => {
+      if (chosen) return; // the page went on to the results
+      server.close();
+      const busy = await fetch(`http://127.0.0.1:${CART_PORT}/`, { method: 'POST' }).then(() => true, () => false);
+      if (!busy) await closeTool().catch(() => {});
+      resolve(null);
+    });
     const server = createServer((req, res) => {
       if (req.method === 'GET' && req.url === '/') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.end(html);
       }
+      if (req.method === 'POST' && (req.url === '/here' || req.url === '/gone')) {
+        return void jsonOf(req).then(data => { if (data.token === token) seen(req.url.slice(1), String(data.page)); res.end(); });
+      }
       if (req.method === 'POST' && req.url === '/search') {
-        let body = '';
-        req.on('data', c => { body += c; });
-        req.on('end', () => {
-          let data = {};
-          try { data = JSON.parse(body); } catch {}
+        return void jsonOf(req).then(data => {
           if (data.token !== token || !String(data.query || '').trim()) { res.statusCode = 403; return res.end(); }
+          chosen = true;
           server.close();
           resolve({ query: String(data.query), show: url => res.end(JSON.stringify({ url })) }); // answered once the results page is up
         });
-        return;
       }
       if (req.method === 'POST' && req.url === '/wallet') { // save your cards & offers
-        let body = '';
-        req.on('data', c => { body += c; });
-        req.on('end', () => {
-          let data = {};
-          try { data = JSON.parse(body); } catch {}
+        return void jsonOf(req).then(data => {
           if (data.token !== token) { res.statusCode = 403; return res.end(); }
-          const w = { ...cleanWallet(data.wallet), used: loadWallet().used }; // used offers are marked on the results page
-          saveWallet(w);
+          wait();
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify(w));
+          res.end(JSON.stringify(storeWallet(data.wallet)));
         });
-        return;
       }
-      res.statusCode = req.url === '/alive' ? 204 : 404;
+      if (req.url === '/alive?used') wait(); // the page was used in the last 15 seconds
+      res.statusCode = req.url.split('?')[0] === '/alive' ? 204 : 404;
       res.end();
     }).listen(UI_PORT, '127.0.0.1', () => openInChrome(`http://127.0.0.1:${UI_PORT}/`));
-    setTimeout(() => { server.close(); resolve(null); }, 20 * 60 * 1000).unref(); // give up after 20 idle minutes
+    // gives up 20 minutes after the page was last used
+    let idle;
+    const wait = () => { clearTimeout(idle); idle = setTimeout(() => { server.close(); resolve(null); }, 20 * 60 * 1000); idle.unref(); };
+    wait();
   });
   if (job) await search(job.query, job.show);
 }
@@ -2071,7 +2151,6 @@ async function phone() {
   const token = randomBytes(16).toString('hex'), RESULTS = `http://127.0.0.1:${CART_PORT}`;
   let child = null, wrong = 0, lockedUntil = 0;
   const signedIn = req => { const c = (String(req.headers.cookie || '').match(/(?:^|;\s*)qcp=([a-f0-9]{64})(?:;|$)/) || [])[1]; return !!c && conf().sessions.includes(sessionHash(c)); };
-  const bodyOf = req => new Promise(r => { let b = ''; req.on('data', c => { if (b.length < 200000) b += c; }); req.on('end', () => r(b)); });
   const send = (res, code, text = '', type = 'text/html; charset=utf-8') => { res.statusCode = code; res.setHeader('Content-Type', type); res.end(text); };
   const results = (path, init) => fetch(RESULTS + path, { ...init, headers: { host: `127.0.0.1:${CART_PORT}` } }); // it answers only to this PC
   // Starts a search here, without opening its page on the PC. Answers once the results page is up.
@@ -2128,9 +2207,7 @@ async function phone() {
     }
     if (path === '/wallet') { // your cards & offers, as on the PC's search page
       if (data.token !== token) return send(res, 403);
-      const w = { ...cleanWallet(data.wallet), used: loadWallet().used };
-      saveWallet(w);
-      return send(res, 200, JSON.stringify(w), 'application/json');
+      return send(res, 200, JSON.stringify(storeWallet(data.wallet)), 'application/json');
     }
     if (['/compare', '/state', '/used', '/list', '/retry'].includes(path)) { // the results page's own requests, passed on as they are
       const r = await results(path, { method: 'POST', body }).catch(() => null);
