@@ -572,6 +572,7 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .past{font-size:11px;color:#777;margin-top:2px} .past.good{color:#1a7f37;font-weight:600} .past.bad{color:#a8741a}
   .use{font:inherit;font-size:11px;margin:0 0 0 6px;padding:0;border:0;background:none;color:#06c;cursor:pointer;text-decoration:underline} .chip.used{color:#999} .chip.used s{color:#999}
   .offers .basket td.tick{text-align:center;width:60px} .offers .basket th:first-child{width:60px} .tick input{width:19px;height:19px;margin:0;vertical-align:middle;cursor:pointer}
+  .allapps{margin:10px 0} .allapps button{font:inherit;font-size:14px;font-weight:600;padding:8px 14px;border:1px solid #1a7f37;border-radius:8px;background:#1a7f37;color:#fff;cursor:pointer} .allapps button:disabled{opacity:.45;cursor:default} .allapps small{color:#666}
   .split{font-size:15px;background:#fff;border:1px solid #f0c330;border-radius:12px;padding:10px 14px;margin:12px 0} .split small{display:block;color:#666;font-size:12px;margin-top:4px} .split div{margin-top:10px} .split ul{margin:4px 0;padding-left:22px;font-size:14px}
   .split button{font:inherit;font-weight:600;padding:9px 14px;margin-top:12px;border:0;border-radius:8px;background:#1a7f37;color:#fff;cursor:pointer} .split button:disabled{opacity:.45;cursor:default}
   .chip.promo{border-color:#f0c330;background:#fffbe8;font-weight:600} .chip.on{border-color:#1a7f37;background:#e3f6e8;color:#1a7f37;font-weight:700}
@@ -940,6 +941,10 @@ function offersTable() {
     // an app that could beat the winner, or has the exact items the winner lacks, but whose cart could not be read
     + (running ? '' : est.filter(r => !r.differs && best && (best.differs || r.net < best.net)).map(r => '<p class="help">⚠ <b>' + esc(r.name) + '</b> has every item you asked for, at about ' + r2(r.net) + ', but the tool could not check its cart. Look there before you pay.</p>').join(''));
   const canTick = CART && !(LIVE && LIVE.gone);
+  // every app whose cart can take your whole list (an item out of stock leaves it out)
+  const tickable = done.concat(est, waiting, guess).map(r => r.name).filter(n => jobOf(n).length), allOn = tickable.every(ticked);
+  const allBtn = canTick && tickable.length > 1 ? '<p class="allapps"><button onclick="tickAll(' + !allOn + ')"' + (searching || running ? ' disabled' : '') + '>'
+    + (allOn ? '✕ Untick all apps' : '🛒 Add to cart on all ' + tickable.length + ' apps') + '</button> <small>' + (allOn ? 'Takes your items out of every cart.' : 'Fills them all; your items then stay only in the cheapest.') + '</small></p>' : '';
   const row = r => '<tr>' + (canTick ? '<td class="tick"><input type="checkbox" aria-label="Add to cart on ' + esc(r.name) + '" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '></td>' : '') + '<td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
     + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + '' : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
         + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
@@ -947,7 +952,7 @@ function offersTable() {
     + (r.next && r.bill ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + ' <span class="na2">' + r.rate + '%</span>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
     + (r.back || r.promoBack ? '<span title="' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '">' + r2(r.back + r.promoBack) + (r.promoBack ? ' <span class="na2">incl. ' + r2(r.promoBack) + ' from the app</span>' : '') + '</span>' : '—')
     + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.bill.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
-  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
+  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? allBtn + '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
     + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
@@ -1185,15 +1190,23 @@ document.getElementById('offers').addEventListener('change', e => {
   if (name) fillCart(name, e.target.checked ? jobOf(name) : []);
 });
 // You ticked an app, or changed its pick while ticked: fill its cart with these items. No items = unticked: take them out.
-async function fillCart(name, items) {
+function fillCart(name, items) { fillApps({ [name]: items }); }
+// The button above the table: ticks every app not yet ticked, or unticks them all.
+function tickAll(on) {
+  const names = [...new Set(payRows().filter(r => r.bill || r.est || r.step || r.guess).map(r => r.name))].filter(n => jobOf(n).length && ticked(n) !== on);
+  if (names.length) fillApps(Object.fromEntries(names.map(n => [n, on ? jobOf(n) : []])));
+}
+function fillApps(apps) {
   if (!CART) return;
   LIVE = LIVE || { step: {}, results: {}, promos: {} };
   LIVE.apps = LIVE.mix ? {} : { ...LIVE.apps };
   LIVE.mix = false;
-  if (items.length) LIVE.apps[name] = items; else delete LIVE.apps[name];
-  delete LIVE.results[name];
-  LIVE.step[name] = 'waiting';
-  tellTool({ apps: { [name]: items } });
+  for (const [name, items] of Object.entries(apps)) {
+    if (items.length) LIVE.apps[name] = items; else delete LIVE.apps[name];
+    delete LIVE.results[name];
+    LIVE.step[name] = 'waiting';
+  }
+  tellTool({ apps });
 }
 async function tellTool(job) {
   const n = ++sent;
