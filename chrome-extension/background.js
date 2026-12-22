@@ -2,12 +2,16 @@
 const TOOL = 'http://127.0.0.1:9334';
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (msg.type === 'close') { chrome.tabs.remove(sender.tab.id); return; } // a cart step's tab, opened by the tool
+  if (msg.type === 'close') { chrome.tabs.remove(sender.tab.id).catch(() => {}); return; } // a cart step's tab, opened by the tool
   const request = msg.type === 'next' ? fetch(`${TOOL}/next`).then(open)
     : msg.type === 'status'
     ? fetch(`${TOOL}/status`)
     : fetch(`${TOOL}/instamart`, { method: 'POST', body: JSON.stringify(msg.body || { products: msg.products }) });
-  request.then(r => r.json()).then(reply, () => reply(null)); // tool not running -> null
+  request.then(r => r.json()).then(reply, () => {
+    reply(null); // tool not running
+    // it stopped (you closed its page) while its small window was open: that window goes too
+    if (last && sender.tab && sender.tab.windowId === last) { chrome.windows.remove(last).catch(() => {}); last = null; }
+  });
   return true; // reply asynchronously
 });
 

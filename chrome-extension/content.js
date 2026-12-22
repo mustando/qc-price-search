@@ -1,5 +1,6 @@
 // Runs on Instamart's search and cart pages. Acts only while the QC tool is waiting for this exact search or for a
 // cart step it started, so your own Instamart browsing is never read, sent or changed. It never checks out or pays.
+let job = null; // what the tool asked of this page, once it is known to be the page the tool opened
 (async () => {
   const query = new URLSearchParams(location.search).get('query') || '';
   const status = await chrome.runtime.sendMessage({ type: 'status' });
@@ -16,6 +17,7 @@
   };
   if (location.pathname.startsWith('/instamart/cart')) {
     if (!status.cart) return;
+    job = status;
     const page = () => document.body.innerText;
     const minus = () => document.querySelector('button[data-testid="add_buttons_minus"]');
     const isEmpty = () => /cart is getting lonely|cart is empty/i.test(page());
@@ -42,7 +44,9 @@
         const row = rows()[i];
         if (!row || row.qty === it.count) break;
         pressed = true;
-        document.querySelector(row.qty < it.count ? `[data-qc-more="${i}"]` : `[data-qc-less="${i}"]`).click();
+        const button = document.querySelector(row.qty < it.count ? `[data-qc-more="${i}"]` : `[data-qc-less="${i}"]`);
+        if (!button) break; // gone while the cart redrew itself: the counts below say what it holds
+        button.click();
         if (await until(() => rows()[i]?.qty !== row.qty, 4000)) missed = 0; else missed++;
         await sleep(300);
       }
@@ -61,6 +65,7 @@
   }
 
   if (status.query.trim().toLowerCase() !== query.trim().toLowerCase()) return;
+  job = status;
   // Cart job: click the Add button of the product chosen on the results page.
   if (status.add) {
     let added = 'no Add button found (already in the cart, or sold out)';
@@ -95,4 +100,8 @@
     if (same >= (found.length >= 8 ? 1 : 3)) break;
   }
   await finish({ products });
-})();
+})().catch(async e => { // the page changed under it: say so at once, rather than leave the tool waiting a minute
+  if (!job) return;
+  await chrome.runtime.sendMessage({ type: 'result', body: { error: `the Instamart page could not be read (${e.message})`, query: job.query } }).catch(() => {});
+  chrome.runtime.sendMessage({ type: 'close' });
+});
