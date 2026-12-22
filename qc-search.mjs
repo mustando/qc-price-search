@@ -559,7 +559,12 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .basket small{display:block;font-weight:400;font-size:11px;color:#888} .basket td.win small{color:#d8f5df}
   .offers .best{position:static;margin-left:4px} .offers td{white-space:normal} .offers .basket th,.offers .basket td{padding:7px 8px} .offers .basket td.tick+td{text-align:left;white-space:nowrap} .offers .basket td.tick+td small{white-space:normal} .offers .basket th:nth-child(2){text-align:left} .offers .basket td.tick~td:nth-child(4){white-space:nowrap} .offers .basket td.tick~td:nth-child(4) small{white-space:normal}
   .pickwrap{flex:0 0 190px;display:flex;flex-direction:column;gap:6px} .pickwrap .card{flex:none}
-  .pickwrap select,.hidden select{width:100%;font-size:12px;padding:4px;border:1px solid #d6c27a;border-radius:6px;background:#fff}
+  .pickbtn{width:100%;font:inherit;font-size:12px;padding:5px 6px;border:1px solid #d6c27a;border-radius:6px;background:#fff;cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .hidden .pickbtn{width:auto;max-width:220px}
+  #pickdlg{width:min(460px,94vw);max-height:80vh;overflow:auto;padding:0;border:0;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.3)} #pickdlg::backdrop{background:rgba(0,0,0,.35)}
+  #pickdlg .ph{position:sticky;top:0;z-index:1;background:#fff;padding:12px 44px 10px 14px;border-bottom:1px solid #eee;font-size:14px} #pickdlg .px{position:absolute;right:6px;top:4px;border:0;background:none;font-size:18px;cursor:pointer;padding:6px 10px}
+  #pickdlg .po{display:flex;gap:10px;align-items:center;width:100%;padding:8px 12px;border:0;border-bottom:1px solid #f0f0f0;background:#fff;font:inherit;text-align:left;cursor:pointer;color:inherit} #pickdlg .po:hover{background:#fafaf2} #pickdlg .po.on{background:#eaf6ec;box-shadow:inset 3px 0 #1a7f37}
+  #pickdlg .po img{width:56px;height:56px;object-fit:contain;flex:none;background:#fafafa;border-radius:6px} #pickdlg .pd{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  #pickdlg .pn,#pickdlg .pt{font-size:13px} #pickdlg .pt{font-weight:600} #pickdlg .pq{font-size:12px;color:#777} #pickdlg .oosn{font-size:12px;color:#b42318} #pickdlg .pp{flex:none;font-size:14px}
   .mine{font-size:11px;font-weight:600;color:#1a7f37;background:#e3f6e8;border-radius:6px;padding:3px 6px;margin-top:4px}
   .hidden{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:#777;margin-top:8px}
   .hidden select{width:auto}
@@ -700,14 +705,31 @@ function choose(i, a, value) {
   if (ticked(app.name)) fillCart(app.name, jobOf(app.name)); // its cart holds the old pick
   else refillSoon(); // your final cart may hold it
 }
-const picker = (i, a) => {
-  const app = DATA[i].apps[a];
-  return '<select onchange="choose(' + i + ',' + a + ',this.value)">'
-    + '<option value="auto"' + (app.chosen ? '' : ' selected') + '>Auto pick' + (app.chosen ? '' : ' ✓') + '</option>'
-    + app.products.map((p, k) => '<option value="' + k + '"' + (app.chosen && app.pick === k ? ' selected' : '') + '>'
-      + esc(rs(p.price) + ' · ' + p.name + (p.qty ? ' · ' + p.qty : '') + (p.status !== 'available' ? ' (out of stock)' : '')) + '</option>').join('')
-    + '<option value="none"' + (app.chosen && app.pick < 0 ? ' selected' : '') + '>✗ Not on this app</option></select>';
-};
+const pickLabel = app => !app.chosen ? 'Auto pick ✓' : app.pick < 0 ? '✗ Not on this app' : 'Your pick: ' + app.products[app.pick].name;
+const picker = (i, a) => '<button type="button" class="pickbtn" onclick="openPick(' + i + ',' + a + ')">' + esc(pickLabel(DATA[i].apps[a])) + ' ▾</button>';
+// The app's products with their photos, in a box over the page: a list inside the sideways-scrolling row of cards would be cut off.
+function openPick(i, a) {
+  const it = DATA[i], app = it.apps[a], auto = app.products[app.auto];
+  let d = document.getElementById('pickdlg');
+  if (!d) {
+    d = document.body.appendChild(document.createElement('dialog'));
+    d.id = 'pickdlg';
+    d.addEventListener('click', e => {
+      if (e.target === d || e.target.closest('.px')) return d.close(); // outside the box, or ✕
+      const b = e.target.closest('[data-v]');
+      if (b) { d.close(); choose(+d.dataset.i, +d.dataset.a, b.dataset.v); }
+    });
+  }
+  d.dataset.i = i; d.dataset.a = a;
+  const opt = (v, on, inner) => '<button type="button" class="po' + (on ? ' on' : '') + '" data-v="' + v + '">' + inner + '</button>';
+  d.innerHTML = '<div class="ph"><b>' + esc(app.name) + '</b> · ' + esc(it.query) + '<button type="button" class="px" aria-label="Close">✕</button></div>'
+    + opt('auto', !app.chosen, '<span class="pd"><span class="pt">Auto pick</span><span class="pq">The tool picks the best match' + (auto ? ': ' + esc(auto.name) : '') + '</span></span>')
+    + app.products.map((p, k) => opt(k, app.chosen && app.pick === k, '<img src="' + esc(p.image || '') + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
+      + '<span class="pd"><span class="pn">' + esc(p.name) + '</span><span class="pq">' + esc(p.qty || '') + (p.unit != null ? ' · ' + rs(Math.round(p.unit)) + ' per ' + esc(p.unitLabel) : '') + '</span>'
+      + (p.status !== 'available' ? '<span class="oosn">Out of stock</span>' : '') + '</span><b class="pp">' + rs(p.price) + '</b>')).join('')
+    + opt('none', app.chosen && app.pick < 0, '<span class="pd"><span class="pt">✗ Not on this app</span><span class="pq">Leave ' + esc(app.name) + ' out for this item</span></span>');
+  d.showModal();
+}
 // Today's price against the earlier days it was seen.
 const dayName = d => new Date(d + 'T00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 function pastNote(p) {
