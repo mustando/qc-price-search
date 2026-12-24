@@ -15,6 +15,7 @@ search box, for your own address and with your own accounts. Runs on your PC (Wi
 2. Add the Instamart extension to your normal Chrome, in its first profile (Chrome only lets you do this by hand). Open
    `chrome://extensions`, turn on **Developer mode**, press **Load unpacked** and choose the `chrome-extension` folder the
    installer shows you. In that same Chrome, sign in to Instamart on swiggy.com and set your address.
+   Keep **Developer mode** on: with it off, Chrome switches the extension off when it updates itself.
 3. Double-click **QC Price Search** on the desktop. The first time it asks for your area and address, then opens the apps in
    a Chrome window of its own: sign in to each, set your delivery location, and close that window.
 
