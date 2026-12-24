@@ -38,7 +38,6 @@ function Install-QC {
         $new = (Get-ChildItem "$tmp\new" -Directory)[0].FullName
         $state = { param($root, $what) Get-ChildItem "$root\$what" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + (Get-FileHash $_.FullName).Hash } | Out-String }
         $library = (& $state $Dir 'package-lock.json') -ne (& $state $new 'package-lock.json')
-        $extension = (& $state $Dir 'chrome-extension') -ne (& $state $new 'chrome-extension')
         New-Item -ItemType Directory -Force $Dir | Out-Null
         # The tool's own files are listed, so that the next update can delete the ones GitHub no longer has. Your settings,
         # cards and sign-ins are never on that list, so they stay.
@@ -56,13 +55,7 @@ function Install-QC {
     # last, so an install that stopped halfway is done again
     Set-Content $mark $latest -Encoding ascii
 
-    if ($Update) {
-        if ($extension) {
-            Add-Type -AssemblyName System.Windows.Forms
-            [System.Windows.Forms.MessageBox]::Show("The Instamart extension has changed too.`n`nIn Chrome, open chrome://extensions and press Reload on `"QC Price Search`".", 'QC Price Search was updated') | Out-Null
-        }
-        return
-    }
+    if ($Update) { return } # the Instamart extension finds its new files by itself (background.js)
 
     powershell -NoProfile -ExecutionPolicy Bypass -File "$Dir\Install-Shortcut.ps1"
     Set-Clipboard 'chrome://extensions'

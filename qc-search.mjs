@@ -334,13 +334,15 @@ const times = it => (it.count > 1 ? ` × ${it.count}` : '');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const rs = n => '₹' + n.toLocaleString('en-IN');
 
-function card(prod, platform) {
+// `ranked`: the same product as rankItem sees it, for its price per kg or litre (the one the product picker shows).
+function card(prod, platform, ranked) {
   const oos = prod.status !== 'available';
   return `<a class="card${oos ? ' oos' : ''}" href="${esc(prod.link || platform.url)}" target="_blank">
     <img src="${esc(prod.image)}" loading="lazy" referrerpolicy="no-referrer">
     <div class="name">${esc(prod.name)}</div>
     <div class="qty">${esc(prod.qty)}</div>
     <div class="price">${rs(prod.price)} ${prod.mrp ? `<s>${rs(prod.mrp)}</s>` : ''}</div>
+    ${ranked?.unit != null ? `<div class="unit">${rs(Math.round(ranked.unit))} per ${esc(ranked.unitLabel)}</div>` : ''}
     <div class="status">${oos ? 'Out of stock' : 'In stock'}</div>
   </a>`;
 }
@@ -675,8 +677,8 @@ ${fold('offerbox', '🎁 Offers for this cart', '<div id="deals"></div>', 'deals
     ? `<h1>Shopping list · ${items.length} items</h1>${stamp()}${listBox}${offersBox}
 ${fold('basketbox', '🧺 Basket: item prices on each app', '<div id="basket"></div>')}
 <h2>🏷️ Each item: every app's match, and where to change a wrong one</h2><div class="items">
-${items.map((it, i) => fold(`item${i}`, `${i + 1}. ${esc(it.query)}${times(it)}`, topBox(i) + appRows(it.results))).join('')}</div>`
-    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${fold('item0', '🏷️ Top match on each app', topBox(0) + appRows(items[0].results), '', true)}`;
+${items.map((it, i) => fold(`item${i}`, `${i + 1}. ${esc(it.query)}${times(it)}`, topBox(i) + appRows(it.results, data[i].apps))).join('')}</div>`
+    : `<h1>“${esc(items[0].query)}”${times(items[0])}</h1>${stamp()}${listBox}${offersBox}${fold('item0', '🏷️ Top match on each app', topBox(0) + appRows(items[0].results, data[0].apps), '', true)}`;
   const json = v => JSON.stringify(v).replace(/</g, '\\u003c');
   return page(items.map(it => it.query).join(', '),
     `${cart ? barHtml('busy', 0, 'Opening the results…') + TRACK_JS(cart.token) : ''}${body}<script>const DATA = ${json(data)}, CART = ${json(cart)}, LIVE_DONE = ${json(live)}, WALLET = ${json(loadWallet())}, FEES = ${json(readJson(FEES_FILE, {}))}, OFFERS = ${json(knownOffers())};\n${PAY}\n${BAR_JS}\n${CLIENT}</script>`);
@@ -719,13 +721,14 @@ ${rows.map(r => `<tr><td>${esc(r.q)}<small>${r.n === PLATFORMS.length ? '✓ all
 }
 
 // Every app's own results, as found: folded into one box, so the next item is close. An app that failed is named on the box.
-function appRows(results) {
+// `ranked`: rankItem's apps for these results, in the same order, product for product.
+function appRows(results, ranked) {
   const failed = results.filter(r => r.error).map(r => r.name);
-  return `<details class="apps"><summary>All results from each app (${results.reduce((n, r) => n + r.products.length, 0)} products)${failed.length ? ` <span>⚠ no results from ${esc(failed.join(', '))}</span>` : ''}</summary>${results.map(r => `
+  return `<details class="apps"><summary>All results from each app (${results.reduce((n, r) => n + r.products.length, 0)} products)${failed.length ? ` <span>⚠ no results from ${esc(failed.join(', '))}</span>` : ''}</summary>${results.map((r, k) => `
 <h2><span class="dot" style="background:${r.color}"></span>${esc(r.name)} <a href="${esc(r.url)}" target="_blank">open search ↗</a></h2>
 ${r.error
     ? `<div class="err">${esc(r.error)}${r.screenshot ? `<img src="data:image/jpeg;base64,${r.screenshot}">` : ''}</div>`
-    : `<div class="row">${r.products.map(p => card(p, r)).join('')}</div>`}`).join('')}</details>`;
+    : `<div class="row">${r.products.map((p, j) => card(p, r, ranked?.[k]?.products[j])).join('')}</div>`}`).join('')}</details>`;
 }
 
 // Runs in the results page: draws each item's top row (with a product picker per app) and the basket

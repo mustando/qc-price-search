@@ -73,8 +73,8 @@ could then reach your PC's page, with only the PIN in the way.
 
 ## Updates
 
-The desktop icon looks for a newer version each time it starts and installs it. If the Instamart extension changed too, it
-asks you to press Reload on it in `chrome://extensions`.
+The desktop icon looks for a newer version each time it starts and installs it. The Instamart extension then updates itself
+when your next search starts. (Is yours older than 2.9? Press Reload on it in `chrome://extensions` once; from then on it does.)
 
 ## What stays on your PC
 
