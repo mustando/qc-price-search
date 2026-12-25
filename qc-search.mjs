@@ -125,7 +125,34 @@ function knownOffers() {
       && !(o.promo && o.from === 'home page' && String(sensible(o.value, o.min)) !== String([o.value, o.min]))) }])); // remembered from a misread banner
 }
 
+// When an app would deliver: { text, mins, late } from its own words ("12 MINS", "Delivery in 2 days or more", "Closed") or from
+// a time, or null when it doesn't say. Late = more than an hour from the search, shown in red. `before` goes in front of a time.
+function deliveryAt(said, before = '') {
+  let at = said, exact = true, later = '';
+  if (!(said instanceof Date)) {
+    if (/closed/i.test(said || '')) return { text: 'closed now', mins: 24 * 60, late: true };
+    const m = String(said || '').match(/(\d+)\s*(?:(?:-|–|to)\s*(\d+)\s*)?(min|hr|hour|day)/i);
+    if (!m) return null;
+    const unit = { min: 1, day: 24 * 60 }[m[3].toLowerCase()] || 60, mins = +(m[2] || m[1]) * unit;
+    if (mins <= 60) return { text: unit === 1 ? `${m[1]}${m[2] ? '–' + m[2] : ''} mins` : `${mins} mins`, mins, late: false };
+    at = new Date(Date.now() + mins * 60000);
+    exact = unit < 24 * 60;
+    if (/or more/i.test(said)) later = ' or later';
+  }
+  const mins = Math.max(1, Math.round((at - Date.now()) / 60000));
+  if (Number.isNaN(mins)) return null;
+  const days = Math.round((new Date(at).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / (24 * 3600 * 1000));
+  // An app that names a day further off (JioMart) shows only the date, so no time is given for it.
+  const text = !before && mins <= 60 ? `${mins} mins`
+    : days < 2 ? `${days ? 'tomorrow' : 'today'}${exact ? ', ' + at.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }) : ''}`
+    : at.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+  return { text: before + text + later, mins, late: mins > 60 };
+}
+const oneSpace = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
+
 // Edit these if a platform changes its search URL.
+// `hears(answer, notes)`: what the site sends its own page about delivery, where the page itself doesn't show it.
+// `delivery(page, result, query, notes)`: what else it takes to know the time, once the products are read.
 const PLATFORMS = [
   { name: 'Blinkit',          color: '#f8cb46', home: 'https://blinkit.com/',                  search: q => `https://blinkit.com/s/?q=${q}` },
   { name: 'Zepto',            color: '#5a1e96', home: 'https://www.zepto.com/',                search: q => `https://www.zepto.com/search?query=${q}` },
@@ -153,9 +180,39 @@ const PLATFORMS = [
     } },
   { name: 'Amazon Now',       color: '#ff9900', home: 'https://www.amazon.in/tez/browse?qcbrand=qqfsWw9RkO',
     // Amazon Now's own store (only 10-minute delivery items), not general Amazon search. It expects the query encoded twice.
-    search: q => `https://www.amazon.in/tez/browse/search?qcbrand=qqfsWw9RkO&searchKeyword=${encodeURIComponent(q)}` },
-  { name: 'JioMart',          color: '#0078ad', home: 'https://www.jiomart.com/',              search: q => `https://www.jiomart.com/products?q=${q}` },
-  { name: 'BigBasket',        color: '#84c225', home: 'https://www.bigbasket.com/',            search: q => `https://www.bigbasket.com/ps/?q=${q}` },
+    search: q => `https://www.amazon.in/tez/browse/search?qcbrand=qqfsWw9RkO&searchKeyword=${encodeURIComponent(q)}`,
+    // how long its stores need now, or when they open
+    hears: async (r, notes) => {
+      if (!r.url().includes('getPreOrderETA')) return;
+      const all = (await r.json()).data.batchPreOrderETAResponse.map(s => {
+        const secs = s.relativeMaxEtaInSeconds ?? s.relativeMinEtaInSeconds, opens = s.constraints?.map(c => c.extraData?.openingTime).find(Boolean);
+        return secs ? deliveryAt(`${Math.ceil(secs / 60)} min`) : opens ? deliveryAt(new Date(+opens), 'opens ') : null;
+      }).filter(Boolean);
+      if (all.length) notes.eta = all.reduce((a, b) => (b.mins < a.mins ? b : a));
+    },
+    // that answer can come just after the products
+    delivery: async (page, result, query, notes) => { for (let i = 0; i < 15 && !notes.eta; i++) await page.waitForTimeout(200); } },
+  { name: 'JioMart',          color: '#0078ad', home: 'https://www.jiomart.com/',              search: q => `https://www.jiomart.com/products?q=${q}`,
+    hears: async (r, notes) => {
+      if (/vertex.*\/products\b/.test(r.url())) for (const x of (await r.json()).items || []) (notes.slugs ||= new Map()).set(oneSpace(x.name), x.slug);
+    },
+    // "Shop All" is its slow catalogue, "Delivery in 2 days or more"; a product's own page has the date. Looks that up for the
+    // product picked for this item.
+    delivery: async (page, result, query, notes) => {
+      if (/shop\s*all/i.test(await page.locator('[class*=searchResultsInQuick]').first().innerText({ timeout: 1000 }).catch(() => ''))) notes.eta = deliveryAt('2 days or more');
+      const x = result.products[rankItem(query, [result]).apps[0].pick], slug = x && notes.slugs?.get(oneSpace(x.name));
+      if (!slug) return;
+      const price = page.waitForResponse(r => r.url().includes('/products/sizes/price'), { timeout: 12000 });
+      price.catch(() => {}); // reported by the await below, unless the page fails to open first
+      await page.goto(`https://www.jiomart.com/product/${slug}`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      const by = (await (await price).text()).match(/"delivery_promise":\{"min":"[^"]*","max":"([^"]+)"/)?.[1];
+      if (by) x.eta = new Date(by);
+    } },
+  { name: 'BigBasket',        color: '#84c225', home: 'https://www.bigbasket.com/',            search: q => `https://www.bigbasket.com/ps/?q=${q}`,
+    // its products say "10 MINS" while its quick store is open; when it is closed only this says so
+    hears: async (r, notes) => {
+      if (r.url().includes('/ui-svc/v2/header') && /"eta_message"\s*:\s*"closed/i.test(await r.text())) notes.eta = deliveryAt('closed');
+    } },
 ];
 
 // Start Chrome as a normal window (own profile: Chrome blocks automating your everyday one), then attach.
@@ -269,6 +326,8 @@ const tabFor = async (context, p) => {
 async function searchPlatform(page, p, query) {
   const url = p.search(encodeURIComponent(query));
   const result = { ...p, url, products: [], error: null, screenshot: null };
+  const notes = {}, hear = r => { p.hears(r, notes).catch(() => {}); };
+  if (p.hears) page.on('response', hear);
   try {
     const open = async () => {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -317,9 +376,11 @@ async function searchPlatform(page, p, query) {
       // a picture that fails must not hide why there are no products
       result.screenshot = await page.screenshot({ type: 'jpeg', quality: 50, timeout: 10000 }).then(b => b.toString('base64'), () => null);
     }
+    if (result.products.length) await p.delivery?.(page, result, query, notes).catch(() => {}); // the prices count without it too
+    for (const x of result.products) x.eta = deliveryAt(x.eta) || notes.eta || null;
   } catch (e) {
     result.error = e.message.split('\n')[0];
-  }
+  } finally { page.off('response', hear); }
   console.log(`  ${p.name.padEnd(17)} ${result.error ? '✗ ' + result.error : '✓ ' + result.products.length + ' items'} · ${query}`);
   return result;
 }
@@ -333,6 +394,7 @@ const times = it => (it.count > 1 ? ` × ${it.count}` : '');
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const rs = n => '₹' + n.toLocaleString('en-IN');
+const etaHtml = eta => (eta ? `<span class="eta${eta.late ? ' late' : ''}">🚚 ${esc(eta.text)}</span>` : '<span class="eta none">🚚 not shown</span>');
 
 // `ranked`: the same product as rankItem sees it, for its price per kg or litre (the one the product picker shows).
 function card(prod, platform, ranked) {
@@ -344,6 +406,7 @@ function card(prod, platform, ranked) {
     <div class="price">${rs(prod.price)} ${prod.mrp ? `<s>${rs(prod.mrp)}</s>` : ''}</div>
     ${ranked?.unit != null ? `<div class="unit">${rs(Math.round(ranked.unit))} per ${esc(ranked.unitLabel)}</div>` : ''}
     <div class="status">${oos ? 'Out of stock' : 'In stock'}</div>
+    ${etaHtml(prod.eta)}
   </a>`;
 }
 
@@ -540,7 +603,7 @@ function rankItem(query, results) {
       const p = pick(r.products);
       return {
         name: r.name, color: r.color,
-        products: r.products.map(x => ({ name: x.name, qty: x.qty, price: x.price, mrp: x.mrp, status: x.status,
+        products: r.products.map(x => ({ name: x.name, qty: x.qty, price: x.price, mrp: x.mrp, status: x.status, eta: x.eta || null,
           link: x.link || r.url, image: x.image, ...assess(x),
           unit: unitPrice(x), unitLabel: { vol: 'litre', count: 'piece' }[unitKind] || 'kg' })),
         pick: p ? r.products.indexOf(p) : -1,
@@ -597,6 +660,7 @@ const CSS = `${BAR_CSS}  #bar{margin:-24px -24px 20px}
   .name{font-size:13px;line-height:1.3;height:3.9em;overflow:hidden;margin-top:6px}
   .qty{font-size:12px;color:#777;height:1.3em} .price{font-weight:700;margin-top:4px} .unit{font-size:12px;color:#1a7f37;font-weight:600} s{color:#999;font-weight:400;font-size:12px}
   .status{font-size:12px;margin-top:2px;color:#1a7f37} .oos .status{color:#c00}
+  .eta{display:inline-block;white-space:nowrap;font-size:12px;color:#1a7f37} .eta.none{color:#888} .eta.late{background:#c5221f;color:#fff;font-weight:700;border-radius:6px;padding:2px 6px} .basket small .eta{font-size:11px}
   .plat{position:absolute;top:8px;left:8px;color:#fff;font-size:11px;padding:2px 6px;border-radius:6px}
   .top{background:linear-gradient(135deg,#fff7d6,#e9f9ee);border:2px solid #f0c330;border-radius:16px;padding:4px 16px 16px;box-shadow:0 4px 14px #f0c33033}
   .top h2{margin:10px 0 6px;color:#7a5a00} .top+.top{margin-top:10px}
@@ -709,7 +773,7 @@ function progressPage(items, all, done, token) {
     if (!a) return '<td class="na">⏳</td>';
     if (!x || x.status !== 'available') return '<td class="na">—</td>';
     const ok = !x.partial, low = Math.min(...it.apps.map(b => b.products[b.pick]).filter(y => y && y.status === 'available' && !y.partial).map(y => y.price));
-    return `<td class="${ok && x.price === low ? 'low' : ok ? '' : 'na'}">${rs(x.price)}${ok ? '' : ' ⚠'}<small>${esc(x.name.slice(0, 40))}${x.qty ? ' · ' + esc(x.qty) : ''}</small></td>`;
+    return `<td class="${ok && x.price === low ? 'low' : ok ? '' : 'na'}">${rs(x.price)}${ok ? '' : ' ⚠'}<small>${esc(x.name.slice(0, 40))}${x.qty ? ' · ' + esc(x.qty) : ''}</small>${x.eta ? `<small>${etaHtml(x.eta)}</small>` : ''}</td>`;
   };
   const rows = items.map((q, i) => ({ q: q + times(all[i]), n: done[i], apps: rankItem(q, all[i].results.filter(Boolean)).apps }));
   const got = done.reduce((a, b) => a + b, 0), total = items.length * PLATFORMS.length;
@@ -737,6 +801,8 @@ ${r.error
 const CLIENT = String.raw`
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const rs = n => '₹' + n.toLocaleString('en-IN');
+// when it would come, in red if that is more than an hour after the search
+const etaHtml = eta => eta ? '<span class="eta' + (eta.late ? ' late' : '') + '">🚚 ' + esc(eta.text) + '</span>' : '<span class="eta none">🚚 not shown</span>';
 const KEY = (it, app) => 'qcpick|' + it.query.trim().toLowerCase() + '|' + app.name;
 for (const it of DATA) for (const app of it.apps) {
   app.auto = app.pick; app.chosen = false;
@@ -781,7 +847,7 @@ function openPick(i, a) {
     + opt('auto', !app.chosen, '<span class="pd"><span class="pt">Auto pick</span><span class="pq">The tool picks the best match' + (auto ? ': ' + esc(auto.name) : '') + '</span></span>')
     + app.products.map((p, k) => opt(k, app.chosen && app.pick === k, '<img src="' + esc(p.image || '') + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
       + '<span class="pd"><span class="pn">' + esc(p.name) + '</span><span class="pq">' + esc(p.qty || '') + (p.unit != null ? ' · ' + rs(Math.round(p.unit)) + ' per ' + esc(p.unitLabel) : '') + '</span>'
-      + (p.status !== 'available' ? '<span class="oosn">Out of stock</span>' : '') + '</span><b class="pp">' + rs(p.price) + '</b>')).join('')
+      + (p.status !== 'available' ? '<span class="oosn">Out of stock</span>' : '') + '<span>' + etaHtml(p.eta) + '</span></span><b class="pp">' + rs(p.price) + '</b>')).join('')
     + opt('none', app.chosen && app.pick < 0, '<span class="pd"><span class="pt">✗ Not on this app</span><span class="pq">Leave ' + esc(app.name) + ' out for this item</span></span>');
   d.showModal();
 }
@@ -810,7 +876,7 @@ function topRow(it, i) {
         : e.app.chosen ? '<div class="mine">✓ Your pick</div>' : '')
       + '<div class="price">' + rs(e.p.price) + ' ' + (e.p.mrp ? '<s>' + rs(e.p.mrp) + '</s>' : '') + '</div>'
       + (e.p.unit != null ? '<div class="unit">' + rs(Math.round(e.p.unit)) + ' per ' + e.p.unitLabel + '</div>' : '<div class="unit">size not listed</div>')
-      + pastNote(e.p) + '<div class="status">' + (oos ? 'Out of stock' : 'In stock') + '</div></a>' + picker(i, a) + '</div>';
+      + pastNote(e.p) + '<div class="status">' + (oos ? 'Out of stock' : 'In stock') + '</div>' + etaHtml(e.p.eta) + '</a>' + picker(i, a) + '</div>';
   }).join('');
   // Apps left out (you chose "Not on this app") can be added back here.
   const left = it.apps.map((app, a) => ({ app, a })).filter(x => x.app.pick < 0 && x.app.products.length);
@@ -830,7 +896,7 @@ function basket() {
   const winner = totals.filter(t => t.n === DATA.length).reduce((a, b) => (!a || b.sum < a.sum ? b : a), null);
   const cell = (e, i) => !e ? '<td class="na">—</td>' : e.p.status !== 'available' ? '<td class="na">out of stock</td>'
     : '<td class="' + (!e.exact ? 'na' : e === mix[i] ? 'low' : '') + '" title="' + esc(e.p.name + ' · ' + e.p.qty + (e.exact ? '' : ' · ' + e.p.note)) + '">'
-      + rs(round(e.p.price * DATA[i].count)) + (e.exact ? '' : ' ⚠') + (DATA[i].count > 1 ? '<small>' + DATA[i].count + ' × ' + rs(e.p.price) + '</small>' : '') + '</td>';
+      + rs(round(e.p.price * DATA[i].count)) + (e.exact ? '' : ' ⚠') + (DATA[i].count > 1 ? '<small>' + DATA[i].count + ' × ' + rs(e.p.price) + '</small>' : '') + (e.p.eta ? '<small>' + etaHtml(e.p.eta) + '</small>' : '') + '</td>';
   const color = name => all.find(a => a.name === name).color;
   return '<div class="wrap"><table class="basket"><tr><th>Item</th>'
     + apps.map(n => '<th><span class="dot" style="background:' + color(n) + '"></span>' + esc(n) + '</th>').join('') + '<th>Cheapest at</th></tr>'
@@ -850,6 +916,11 @@ const colorOf = name => DATA.flatMap(it => it.apps).find(a => a.name === name).c
 const got = name => DATA.map(it => entry(it.apps.find(a => a.name === name) || {}));
 // You can tick every app that has a product in stock for each item; one that is not an exact match is marked as different.
 const inStock = e => e && e.p.status === 'available';
+// When an app would bring your whole list: its slowest item.
+function appEta(name) {
+  const etas = got(name).filter(inStock).map(e => e.p.eta).filter(Boolean), slow = etas.reduce((a, b) => (!a || b.mins > a.mins ? b : a), null);
+  return etaHtml(slow) + (etas.some(x => x.text !== slow.text) ? '<small>its slowest item</small>' : '');
+}
 const ticked = name => !!(LIVE && !LIVE.mix && LIVE.apps && LIVE.apps[name]); // LIVE.mix: the carts hold your final cart instead
 const jobOf = name => got(name).every(inStock) ? got(name).map((e, i) => ({ query: DATA[i].query, name: e.p.name, price: e.p.price, count: DATA[i].count, exact: !!ok(e) })) : [];
 const r2 = n => rs(Math.round(n * 100) / 100);
@@ -937,14 +1008,14 @@ function fillSplit() {
   render();
 }
 function mixPicker() {
-  return '<div class="wrap"><table class="basket"><tr><th>Item</th><th>Product and app</th><th>Price</th></tr>' + mixList().map((e, i) => {
+  return '<div class="wrap"><table class="basket"><tr><th>Item</th><th>Product and app</th><th>Price</th><th>Delivery</th></tr>' + mixList().map((e, i) => {
     const it = DATA[i], low = lowest(i, appNames);
     return '<tr><td>' + esc(it.query) + (it.count > 1 ? ' <b>× ' + it.count + '</b>' : '') + '</td><td><select aria-label="Product for ' + esc(it.query) + '" onchange="pickMix(' + i + ',this.value)">'
       + (e ? '' : '<option selected disabled>Nothing in stock matches: choose a product</option>')
       + it.apps.map((app, a) => !app.products.length ? '' : '<optgroup label="' + esc(app.name) + '">' + app.products.map((p, k) => '<option value="' + a + ':' + k + '"' + (e && e.app === app && e.p === p ? ' selected' : '') + (p.status !== 'available' ? ' disabled' : '') + '>'
-        + esc(app.name + ' · ' + rs(p.price) + ' · ' + p.name + (p.qty ? ' · ' + p.qty : '') + (p.status !== 'available' ? ' (out of stock)' : '')) + '</option>').join('') + '</optgroup>').join('') + '</select>'
+        + esc(app.name + ' · ' + rs(p.price) + ' · ' + p.name + (p.qty ? ' · ' + p.qty : '') + (p.eta && p.eta.late ? ' · 🔴 ' + p.eta.text : '') + (p.status !== 'available' ? ' (out of stock)' : '')) + '</option>').join('') + '</optgroup>').join('') + '</select>'
       + (e && !e.exact ? '<small class="na">⚠ not an exact match: ' + esc(e.p.note) + '</small>' : '') + '</td><td>' + (e ? r2(e.p.price * it.count) + (it.count > 1 ? '<small>' + it.count + ' × ' + rs(e.p.price) + '</small>' : '') : '—')
-      + (e && low && low.p.price < e.p.price ? '<small>' + esc(low.app.name) + ' has one for ' + rs(low.p.price) + '</small>' : '') + '</td></tr>';
+      + (e && low && low.p.price < e.p.price ? '<small>' + esc(low.app.name) + ' has one for ' + rs(low.p.price) + '</small>' : '') + '</td><td>' + (e ? etaHtml(e.p.eta) : '—') + '</td></tr>';
   }).join('') + '</table></div>';
 }
 // What each app's share costs: from its real cart once that holds exactly these items, until then with the fees seen before.
@@ -1024,14 +1095,15 @@ function offersTable() {
     + (allOn ? '✕ Untick all apps' : '🛒 Add to cart on all ' + tickable.length + ' apps') + '</button> <small>' + (allOn ? 'Takes your items out of every cart.' : 'Fills them all; your items then stay only in the cheapest.') + '</small></p>' : '';
   const row = r => '<tr>' + (canTick ? '<td class="tick"><input type="checkbox" aria-label="Add to cart on ' + esc(r.name) + '" data-app="' + esc(r.name) + '"' + (ticked(r.name) ? ' checked' : '') + (searching ? ' disabled' : '') + '></td>' : '') + '<td><span class="dot" style="display:inline-block;background:' + colorOf(r.name) + '"></span> ' + esc(r.name) + (r === best && done.length > 1 ? ' <span class="best">Best</span>' : '') + (r.est ? '<small class="na">estimate: its cart could not be checked (' + esc(r.est) + ')</small>' : '') + (r.differs ? '<small class="na">⚠ not the same item: ' + esc(r.differs) + '</small>' : '') + '</td><td>' + r2(r.items) + '</td><td>'
     + (r.est || r.guess ? (r.noFee ? 'not known' : 'about ' + r2(r.fees)) + '' : r.bill ? (r.fees ? r2(r.fees) : 'FREE') + '<small>' + r.bill.feeLines.filter(f => f.amount).map(f => esc(f.name) + ' ' + r2(f.amount)).join('<br>')
-        + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>'
+        + (r.bill.freeDelivery && r.fees ? '<br>free delivery if you add ' + r2(r.bill.freeDelivery) : '') + '</small>' : '<small>⏳ ' + esc(r.step) + '</small>') + '</td><td>' + appEta(r.name) + '</td><td>'
     + (r.used.map(o => esc(offerText(o)) + ' <b>−' + r2(offerValue(o, r.items)) + '</b>' + seenOn(o)).join('<br>') || '—')
     + (r.next && r.bill ? '<small>Add ' + r2(r.next.more) + ' more: ' + esc(offerText(r.next.o)) + '</small>' : '') + '</td><td>' + (r.card ? esc(r.card.name) + ' <span class="na2">' + r.rate + '%</span>' : 'any') + '</td><td>' + r2(r.now) + '</td><td>'
     + (r.back || r.promoBack ? '<span title="' + [r.promoBack ? esc(r.name) + ' ' + r2(r.promoBack) + (r.promo && r.promo.day ? ' (remembered)' : '') : '', r.back ? 'card ' + r2(r.back) : ''].filter(Boolean).join(' + ') + '">' + r2(r.back + r.promoBack) + (r.promoBack ? ' <span class="na2">incl. ' + r2(r.promoBack) + ' from the app</span>' : '') + '</span>' : '—')
     + '</td><td class="' + (r === best ? 'win' : '') + '"><b>' + r2(r.net) + '</b>' + (r.short ? '<small class="na">below the ' + rs(r.minOrder) + ' minimum order</small>' : '') + '</td></tr>';
-  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? allBtn + '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
+  return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? allBtn + '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Delivery</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
+    + '<p class="help">Delivery = what each app said when you searched; red = more than an hour. JioMart names the exact day only for the product the tool picked.</p>'
     + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
     + '<details class="help"><summary>💳 What each of your cards gives back</summary><ul>' + WALLET.cards.map(c => '<li><b>' + esc(c.name) + '</b>: counted as ' + c.rate + '%'
       + (c.special && c.special.app && c.special.rate ? ', ' + c.special.rate + '% on ' + esc(c.special.app) : '') + (c.note ? '. ' + esc(c.note) : '') + '</li>').join('') + '</ul></details>';
@@ -1595,7 +1667,7 @@ async function searchViaExtension(bridge, p, query) {
     bridge.expect(query);
     products = (await attempt(30))?.products;
   }
-  if (Array.isArray(products) && products.length) result.products = products;
+  if (Array.isArray(products) && products.length) result.products = products.map(x => ({ ...x, eta: deliveryAt(x.eta) }));
   else result.error = products ? 'No products found on Instamart for this search.'
     : 'Instamart data did not arrive. Check the QC Price Search extension is installed in Chrome (see the setup note), or click "open search".';
   console.log(`  ${p.name.padEnd(17)} ${result.error ? '✗ ' + result.error : '✓ ' + result.products.length + ' items (via extension)'} · ${query}`);

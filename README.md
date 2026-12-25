@@ -26,6 +26,7 @@ Add your cards under "My cards & offers" on the search page, so cashback and car
 - The bar at the top of every page says whether the tool is ready for you or still working, and how far it is.
 - Type one item, or several separated by commas. `x3` after an item means three of it.
 - The results page shows every app's price, cheapest first. Wrong product? Pick the right one with the button under it.
+- 🚚 is when the app said it would deliver, at the time of the search. Red means more than an hour, or that the app is closed.
 - Change the list at the top of the results page: add, edit or remove items, or press − and + for how many. Only new or
   edited items are searched; in a cart you ticked, only the items you added, removed or changed are touched.
 - An app's page didn't load, or it found nothing? Open **Re-search in any app** under your list and press **Retry** next to it. Only that app is searched again.
