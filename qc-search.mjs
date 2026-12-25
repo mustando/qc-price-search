@@ -192,14 +192,16 @@ const PLATFORMS = [
     },
     // that answer can come just after the products
     delivery: async (page, result, query, notes) => { for (let i = 0; i < 15 && !notes.eta; i++) await page.waitForTimeout(200); } },
-  { name: 'JioMart',          color: '#0078ad', home: 'https://www.jiomart.com/',              search: q => `https://www.jiomart.com/products?q=${q}`,
+  // journey=quick: its quick-commerce section. Without it JioMart searches whichever section was used last.
+  { name: 'JioMart',          color: '#0078ad', home: 'https://www.jiomart.com/',              search: q => `https://www.jiomart.com/products?q=${q}&journey=quick`,
     hears: async (r, notes) => {
       if (/vertex.*\/products\b/.test(r.url())) for (const x of (await r.json()).items || []) (notes.slugs ||= new Map()).set(oneSpace(x.name), x.slug);
     },
-    // "Shop All" is its slow catalogue, "Delivery in 2 days or more"; a product's own page has the date. Looks that up for the
-    // product picked for this item.
+    // Below what Quick has, the page lists "Shop All", its slow catalogue ("Delivery in 2 days or more"). That counts only when
+    // Quick has nothing. A product's own page has the date: looks that up for the product picked for this item.
     delivery: async (page, result, query, notes) => {
-      if (/shop\s*all/i.test(await page.locator('[class*=searchResultsInQuick]').first().innerText({ timeout: 1000 }).catch(() => ''))) notes.eta = deliveryAt('2 days or more');
+      const quick = result.products.filter(x => !/days or more/i.test(x.eta));
+      if (quick.length) { result.products = quick; return; }
       const x = result.products[rankItem(query, [result]).apps[0].pick], slug = x && notes.slugs?.get(oneSpace(x.name));
       if (!slug) return;
       const price = page.waitForResponse(r => r.url().includes('/products/sizes/price'), { timeout: 12000 });
@@ -1103,7 +1105,7 @@ function offersTable() {
   return head + (mixing ? '' : biggerBox(best, done) + splitBox(best)) + (done.length || est.length || waiting.length || guess.length ? allBtn + '<div class="wrap"><table class="basket"><tr>' + (canTick ? '<th>Add to cart</th>' : '') + '<th>App</th><th>Items</th><th>Fees</th><th>Delivery</th><th>Discount</th><th>Pay with</th><th>You pay</th><th>Cashback</th><th>Effective cost</th></tr>'
     + done.concat(est, waiting, guess).map(row).join('') + '</table></div>' : '')
     + (failed.length ? '<p class="help">Not compared: ' + failed.map(r => '<b>' + esc(r.name) + '</b> (' + esc(r.why) + ')').join(' · ') + '</p>' : '')
-    + '<p class="help">Delivery = what each app said when you searched; red = more than an hour. JioMart names the exact day only for the product the tool picked.</p>'
+    + '<p class="help">Delivery = what each app said when you searched; red = more than an hour. JioMart is searched in its Quick section; what Quick does not have comes from its slower Shop All, with the exact day only for the product the tool picked.</p>'
     + '<p class="help">Effective cost = items + delivery and fees − discount − cashback. Many card offers work only once per card. If you have had one already, press “I’ve used this” next to it below.</p>'
     + '<details class="help"><summary>💳 What each of your cards gives back</summary><ul>' + WALLET.cards.map(c => '<li><b>' + esc(c.name) + '</b>: counted as ' + c.rate + '%'
       + (c.special && c.special.app && c.special.rate ? ', ' + c.special.rate + '% on ' + esc(c.special.app) : '') + (c.note ? '. ' + esc(c.note) : '') + '</li>').join('') + '</ul></details>';
