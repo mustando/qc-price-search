@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "QC Price Search - Instamart reader",
-  "version": "2.10",
+  "version": "2.11",
   "description": "When the QC Price Search tool on this PC asks for it, reads the Instamart search results it opened, and fills, reads or empties the Instamart cart to compare totals. It never checks out or pays.",
   "host_permissions": ["http://127.0.0.1:9334/*"],
   "background": { "service_worker": "background.js" },

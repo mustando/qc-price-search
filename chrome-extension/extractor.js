@@ -143,8 +143,8 @@ function extractProducts({ max, query }) {
   const unique = [...new Map(cards.map(c => [c.el, c])).values()]
     .filter(c => !cards.some(o => o.el !== c.el && c.el.contains(o.el)));
 
-  // When it would be delivered, in the app's own words: "12 MINS" alone on a line, or "Delivery in 2 days or more".
-  const WHEN = /^\d+(\s*(-|–|to)\s*\d+)?\s*min(ute)?s?$|^(deliver(y|ed|ing)|get it)\b.{0,12}\b(in|within)\b.{0,6}\d.{0,14}\b(min|hr|hour|day)/i;
+  // When it would be delivered, in the app's own words: "12 MINS" or "2 Hrs" alone on a line, or "Delivery in 2 days or more".
+  const WHEN = /^\d+(\s*(-|–|to)\s*\d+)?\s*(min(ute)?|hr)s?$|^(deliver(y|ed|ing)|get it)\b.{0,12}\b(in|within)\b.{0,6}\d.{0,14}\b(min|hr|hour|day)/i;
   // Some apps (Zepto) put it under the card's text: looks as far around the card as no other card begins.
   const around = el => { while (el.parentElement && el.parentElement !== document.body && !unique.some(o => o.el !== el && !el.contains(o.el) && el.parentElement.contains(o.el))) el = el.parentElement; return el; };
   // The page's own lines, for the products that have none. "Delivery in ..." is about the products below it (JioMart puts its
