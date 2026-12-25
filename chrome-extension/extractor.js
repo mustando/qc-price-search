@@ -143,6 +143,18 @@ function extractProducts({ max, query }) {
   const unique = [...new Map(cards.map(c => [c.el, c])).values()]
     .filter(c => !cards.some(o => o.el !== c.el && c.el.contains(o.el)));
 
+  // When it would be delivered, in the app's own words: "12 MINS" alone on a line, or "Delivery in 2 days or more".
+  const WHEN = /^\d+(\s*(-|–|to)\s*\d+)?\s*min(ute)?s?$|^(deliver(y|ed|ing)|get it)\b.{0,12}\b(in|within)\b.{0,6}\d.{0,14}\b(min|hr|hour|day)/i;
+  // Some apps (Zepto) put it under the card's text: looks as far around the card as no other card begins.
+  const around = el => { while (el.parentElement && el.parentElement !== document.body && !unique.some(o => o.el !== el && !el.contains(o.el) && el.parentElement.contains(o.el))) el = el.parentElement; return el; };
+  // The page's own lines, for the products that have none. "Delivery in ..." is about the products below it (JioMart puts its
+  // slow ones under such a line); without one, the first bare time counts, the one at the top of the page.
+  const pageLines = [], texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let t = texts.nextNode(); t; t = texts.nextNode()) {
+    if (WHEN.test(t.data.trim()) && isVisible(t.parentElement) && !unique.some(c => around(c.el).contains(t))) pageLines.push({ t, text: t.data.trim() });
+  }
+  const pageWhen = el => (pageLines.findLast(l => /^\D/.test(l.text) && l.t.compareDocumentPosition(el) & 4) || pageLines.find(l => /^\d/.test(l.text)))?.text || '';
+
   const out = [];
   const seen = new Set();
   for (const { el, img } of unique) {
@@ -186,6 +198,7 @@ function extractProducts({ max, query }) {
     out.push({
       name, qty, price, mrp: mrp > price ? mrp : null, status, link,
       image: img.currentSrc || img.src || img.dataset.src || '',
+      eta: around(el).innerText.split('\n').map(s => s.trim()).find(l => WHEN.test(l)) || pageWhen(el),
     });
     if (out.length >= max) break;
   }
